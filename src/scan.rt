@@ -93,13 +93,16 @@ impl<'a> Cursor<'a> {
         slice(self.text, from, self.at)
     }
 
-    /// The name that is next (Name), with any colons.
+    /// The name that is next (Name), with any colons. It stays where it is if there is none.
     pub(crate) fn name(&mut self) -> Result<&'a str, Fault> {
         let before = *self;
         let name = self.token();
         match name.chars().next() {
             Some(first) if is_name_start(first) => Ok(name),
-            _ => Err(before.fault(XmlErrorKind::InvalidName)),
+            _ => {
+                *self = before;
+                Err(before.fault(XmlErrorKind::InvalidName))
+            }
         }
     }
 
@@ -204,9 +207,10 @@ impl<'a> Cursor<'a> {
                 digits = digits.saturating_add(1);
             }
             self.at = self.at.saturating_add(digits);
-            if digits == 0 || !self.eat(";") {
+            if !self.eat(";") {
                 return Err(fault);
             }
+            // Without a digit it is U+0000, which no document may have.
             return match char::from_u32(number) {
                 Some(c) if crate::chars::is_char(c) => Ok(Reference::Character(c)),
                 _ => Err(fault),

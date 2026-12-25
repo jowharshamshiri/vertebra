@@ -7,6 +7,8 @@
 //!     conformance cases FOLDER EXPECTED    every case for the Fifth Edition, with the result that EXPECTED has for it
 //!     conformance results FOLDER           what EXPECTED would be
 //!     conformance times [NAME...]
+//!     conformance document NAME            one of the documents of `times`
+//!     conformance memory FILE              what reading it takes
 //!     conformance trees FILE               the result and the tree of each document in FILE, which has them as lines in hexadecimal
 
 #![dialect(Rust)]
@@ -292,6 +294,8 @@ fn hard(name: &str, n: usize) -> (String, Option<XmlErrorKind>) {
         "declared attributes, many elements" => {
             format!("<!DOCTYPE a [<!ATTLIST b {}>]><a>{}</a>", numbered("b", " ID #IMPLIED ", n), "<b/>".repeat(n))
         }
+        "a long default" => format!("<!DOCTYPE a [<!ATTLIST b {} CDATA ''>]><a>{}</a>", "c".repeat(n), "<b/>".repeat(n / 4)),
+        "a long default namespace" => format!("<!DOCTYPE a [<!ATTLIST b xmlns CDATA '{}'>]><a>{}</a>", "u".repeat(n), "<b/>".repeat(n / 4)),
         "namespaces" => format!("<a {}/>", numbered("xmlns:b", "='u' ", n)),
         "namespaces and elements" => format!("<a {}>{}</a>", numbered("xmlns:b", "='u' ", n), "<b0:c/>".repeat(n)),
         "a long namespace" => format!("<a xmlns='{}'>{}</a>", "u".repeat(n), "<b/>".repeat(n)),
@@ -332,9 +336,9 @@ fn hard(name: &str, n: usize) -> (String, Option<XmlErrorKind>) {
     (text, result)
 }
 
-const HARD: [&str; 33] = [
+const HARD: [&str; 35] = [
     "text", "elements", "a feed", "attributes", "attributes with a prefix", "attributes of one prefix each", "declared attributes",
-    "declared attributes, many elements", "namespaces", "namespaces and elements", "a long namespace", "a namespace on each", "nested",
+    "declared attributes, many elements", "a long default", "a long default namespace", "namespaces", "namespaces and elements", "a long namespace", "a namespace on each", "nested",
     "nested, with namespaces", "entities", "entities in values", "entities in a row", "a long name", "colons", "references", "ampersands",
     "pieces of text", "comments", "comments without an end", "a comment without an end", "CDATA without an end", "brackets",
     "instructions", "white space", "line ends", "a content model", "parameter entities", "a tag without an end",
@@ -351,6 +355,29 @@ fn time(text: &str) -> (u128, Option<XmlErrorKind>) {
         result = read.err().map(|e| e.kind());
     }
     (least, result)
+}
+
+/// The most memory that the program had since `forget_peak`, in bytes.
+fn peak() -> usize {
+    let status = std::fs::read_to_string("/proc/self/status").expect("status");
+    let line = status.lines().find(|l| l.starts_with("VmHWM")).expect("VmHWM");
+    let kilobytes: usize = line.split_whitespace().nth(1).expect("a number").parse().expect("a number");
+    kilobytes * 1024
+}
+
+fn forget_peak() {
+    std::fs::write("/proc/self/clear_refs", "5").expect("clear_refs");
+}
+
+/// How many bytes reading one document takes beside the document, for each byte of it. It is read from a file, since memory that the
+/// program had used and freed before would not show.
+fn run_memory(file: &str) {
+    let bytes = std::fs::read(file).expect(file);
+    forget_peak();
+    let before = peak();
+    let document = vertebra::Options::new().max_depth(usize::MAX).parse(&bytes);
+    let taken = peak() - before;
+    println!("{:>9} bytes, {taken:>10} taken, {:>5.1} for each, accepted: {}", bytes.len(), taken as f64 / bytes.len() as f64, document.is_ok());
 }
 
 fn run_times(only: &[&str]) -> bool {
@@ -390,12 +417,20 @@ fn main() -> ExitCode {
             true
         }
         ["times", only @ ..] => run_times(only),
+        ["document", name] => {
+            print!("{}", hard(name, 200_000).0);
+            true
+        }
+        ["memory", file] => {
+            run_memory(file);
+            true
+        }
         ["trees", file] => {
             run_trees(file);
             true
         }
         _ => {
-            eprintln!("usage: conformance cases FOLDER EXPECTED | results FOLDER | times [NAME...] | trees FILE");
+            eprintln!("usage: conformance cases FOLDER EXPECTED | results FOLDER | times [NAME...] | document NAME | memory FILE | trees FILE");
             false
         }
     };

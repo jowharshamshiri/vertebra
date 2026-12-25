@@ -5,6 +5,8 @@
 
 use std::error::Error;
 use std::fmt::{self, Display, Formatter};
+use std::string::String;
+use std::vec::Vec;
 
 /// What is wrong.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -113,9 +115,35 @@ impl XmlError {
 }
 
 impl Display for XmlError {
-    #[partial]
+    // It writes some text, whatever the error, so writing it into a string never fails.
+    ghost shows = { λ _. Some specs.any_text };
+
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        write!(f, "line {}, column {}: {}", self.line, self.column, text_of(self.kind))
+        f.write_str(message(*self).as_str())
+    }
+}
+
+fn message(error: XmlError) -> String {
+    let mut out = String::from("line ");
+    push_number(&mut out, error.line);
+    out.push_str(", column ");
+    push_number(&mut out, error.column);
+    out.push_str(": ");
+    out.push_str(text_of(error.kind));
+    out
+}
+
+/// Adds a number in decimal digits.
+fn push_number(out: &mut String, number: usize) {
+    let mut digits: Vec<u8> = Vec::new();
+    let mut left = number;
+    digits.push((left % 10) as u8);
+    while left >= 10 {
+        left /= 10;
+        digits.push((left % 10) as u8);
+    }
+    while let Some(digit) = digits.pop() {
+        out.push((b'0'.saturating_add(digit)) as char);
     }
 }
 

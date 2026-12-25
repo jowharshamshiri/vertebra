@@ -4,7 +4,7 @@
 //! What a reading collects: symbols for names, nodes, and how much entities may still make.
 
 use crate::chars::is_name_start;
-use crate::document::{Binding, Buffer, Field, NONE, Record, Shape, Span, XML_NAMESPACE, XMLNS_NAMESPACE};
+use crate::document::{Binding, Buffer, EMPTY, Field, NONE, Record, Shape, Span, XML_NAMESPACE, XMLNS_NAMESPACE, XMLNS_PREFIX};
 use crate::error::XmlErrorKind;
 use crate::scan::{Cursor, Fault, Reference, has_byte, slice};
 use std::collections::BTreeMap;
@@ -37,6 +37,27 @@ pub(crate) fn at(list: &[u32], index: u32) -> u32 {
     }
 }
 
+/// The symbols of a name.
+#[derive(Clone, Copy)]
+pub(crate) struct Name {
+    pub(crate) whole: u32,
+    pub(crate) prefix: u32,
+    pub(crate) local: u32,
+}
+
+impl Name {
+    /// The symbol of the prefix that an attribute of this name binds, EMPTY for `xmlns` itself, if it is a namespace declaration.
+    pub(crate) fn binds(self) -> Option<u32> {
+        if self.prefix == XMLNS_PREFIX {
+            Some(self.local)
+        } else if self.whole == XMLNS_PREFIX {
+            Some(EMPTY)
+        } else {
+            None
+        }
+    }
+}
+
 /// Texts by numbers, each text once.
 #[derive(Drop)]
 pub(crate) struct Symbols {
@@ -46,12 +67,14 @@ pub(crate) struct Symbols {
 }
 
 impl Symbols {
-    /// With EMPTY, XML and XMLNS.
+    /// With those that every document has.
     fn new() -> Symbols {
         let mut symbols = Symbols { ids: BTreeMap::new(), names: String::new(), ends: Vec::new() };
         symbols.id("");
         symbols.id(XML_NAMESPACE);
         symbols.id(XMLNS_NAMESPACE);
+        symbols.id("xml");
+        symbols.id("xmlns");
         symbols
     }
 
@@ -60,6 +83,12 @@ impl Symbols {
             Some(&id) => Some(id),
             None => None,
         }
+    }
+
+    /// The symbols of a name as written, of its prefix and of its local part. None if it is not a prefix and a name, or a name alone.
+    pub(crate) fn name(&mut self, text: &str) -> Option<Name> {
+        let (prefix, local) = split(text)?;
+        Some(Name { whole: self.id(text), prefix: self.id(prefix), local: self.id(local) })
     }
 
     pub(crate) fn id(&mut self, text: &str) -> u32 {

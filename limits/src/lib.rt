@@ -7,4 +7,86 @@
 #![targets("x86_64-linux")]
 #![total]
 
-// <A function or more that call every public function of vertebra.>
+use vertebra::{Document, Element, Kind, MAX_DEPTH, MAX_EXPANDED, MAX_LENGTH, Options, XmlError, parse, parse_str};
+
+/// The titles of a feed.
+pub fn titles(feed: &[u8]) -> Result<Vec<String>, XmlError> {
+    let feed = parse(feed)?;
+    let mut titles: Vec<String> = Vec::new();
+    for item in feed.root().descendants().filter(|element| element.is("", "item")) {
+        if let Some(title) = item.child("", "title") {
+            titles.push(title.text());
+        }
+    }
+    Ok(titles)
+}
+
+/// How many elements of SVG a document has.
+pub fn drawn(document: &Document) -> usize {
+    document.root().descendants().filter(|element| element.namespace() == "http://www.w3.org/2000/svg").count()
+}
+
+/// Why a text is refused.
+pub fn message(text: &str) -> Option<String> {
+    match Options::new().max_depth(MAX_DEPTH / 2).max_expanded(MAX_EXPANDED / 2).allow_doctype(false).parse_str(text) {
+        Ok(_) => None,
+        Err(error) => Some(error.to_string()),
+    }
+}
+
+pub fn place(error: XmlError) -> (bool, usize, usize, usize) {
+    (error.kind() == vertebra::XmlErrorKind::TooLong, error.offset(), error.line(), error.column())
+}
+
+/// The sizes of all that a document has.
+pub fn size(text: &str) -> usize {
+    let document = match parse_str(text) {
+        Ok(document) => document,
+        Err(_) => match Options::new().parse(text.as_bytes()) {
+            Ok(document) => document,
+            Err(_) => return MAX_LENGTH,
+        },
+    };
+    let mut sum = document.text().len().saturating_add(document.position(text.len()).0);
+    if let Some(doctype) = document.doctype() {
+        sum = sum.saturating_add(doctype.name().len());
+        sum = sum.saturating_add(doctype.public_id().unwrap_or("").len()).saturating_add(doctype.system_id().unwrap_or("").len());
+    }
+    for node in document.nodes() {
+        sum = sum.saturating_add(node.range().1);
+        if node.parent().is_some() {
+            sum = sum.saturating_add(1);
+        }
+        sum = sum.saturating_add(match node.kind() {
+            Kind::Element(element) => parts(element),
+            Kind::Text(text) | Kind::Comment(text) => text.len(),
+            Kind::Instruction(target, data) => target.len().saturating_add(data.len()),
+        });
+    }
+    sum
+}
+
+fn parts(element: Element<'_>) -> usize {
+    let mut sum = element.name().len().saturating_add(element.prefix().len()).saturating_add(element.range().0);
+    for attribute in element.attributes() {
+        sum = sum.saturating_add(attribute.name().len()).saturating_add(attribute.value().len());
+        if !attribute.is_default() {
+            sum = sum.saturating_add(attribute.range().0);
+        }
+    }
+    for declaration in element.declarations() {
+        sum = sum.saturating_add(declaration.prefix().len()).saturating_add(declaration.namespace().len());
+    }
+    for child in element.children() {
+        sum = sum.saturating_add(child.attribute("id").unwrap_or("").len());
+        sum = sum.saturating_add(child.attribute_ns("http://www.w3.org/1999/xlink", "href").unwrap_or("").len());
+        sum = sum.saturating_add(child.namespace_of("p").unwrap_or("").len());
+        if child.parent().is_none() {
+            return 0;
+        }
+    }
+    for node in element.nodes() {
+        sum = sum.saturating_add(node.range().0);
+    }
+    sum
+}

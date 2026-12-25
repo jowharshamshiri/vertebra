@@ -3,9 +3,83 @@
 
 //! What each rule refuses and what it lets through.
 
+use crate::XmlErrorKind::*;
 use crate::document::{line_starts, place_in};
-use crate::scan::{Cursor, Reference};
+use crate::{Attributes, Document, Element, Kind, Nodes, Options, XmlErrorKind, parse, parse_str};
+use std::string::{String, ToString};
 use std::vec::Vec;
+
+/// A document on one line: elements as `{namespace}prefix:name(attributes)[contents]`, texts in quotes.
+#[partial]
+fn shown(document: &Document) -> String {
+    let mut out = String::new();
+    push_nodes(&mut out, document.nodes());
+    out
+}
+
+#[partial]
+fn push_nodes(out: &mut String, nodes: Nodes<'_>) {
+    for node in nodes {
+        match node.kind() {
+            Kind::Element(element) => push_element(out, element),
+            Kind::Text(text) => push_all(out, &["'", text, "'"]),
+            Kind::Comment(text) => push_all(out, &["#", text, "#"]),
+            Kind::Instruction(target, data) => push_all(out, &["?", target, " ", data, "?"]),
+        }
+    }
+}
+
+fn push_all(out: &mut String, texts: &[&str]) {
+    for text in texts {
+        out.push_str(text);
+    }
+}
+
+#[partial]
+fn push_element(out: &mut String, element: Element<'_>) {
+    if element.namespace().len() > 0 {
+        push_all(out, &["{", element.namespace(), "}"]);
+    }
+    if element.prefix().len() > 0 {
+        push_all(out, &[element.prefix(), ":"]);
+    }
+    out.push_str(element.name());
+    push_attributes(out, element.attributes());
+    out.push_str("[");
+    push_nodes(out, element.nodes());
+    out.push_str("]");
+}
+
+fn push_attributes(out: &mut String, attributes: Attributes<'_>) {
+    for a in attributes {
+        push_all(out, &["(", a.prefix(), if a.prefix().len() > 0 { ":" } else { "" }, a.name(), "=", a.value()]);
+        push_all(out, &[if a.is_default() { "+" } else { "" }, ")"]);
+    }
+}
+
+#[partial]
+fn check_trees(cases: &[(&str, &str)]) {
+    for (text, wanted) in cases {
+        match parse(text.as_bytes()) {
+            Ok(document) => assert_eq!(shown(&document).as_str(), *wanted),
+            Err(error) => panic!("{text}: {error}"),
+        }
+    }
+}
+
+/// Each document is refused for this reason, at the byte where it has `at` for the first time.
+#[partial]
+fn check_errors(cases: &[(&str, XmlErrorKind, &str)]) {
+    for (text, kind, at) in cases {
+        match parse(text.as_bytes()) {
+            Ok(document) => panic!("{text}: accepted as {}", shown(&document)),
+            Err(error) => {
+                let place = text.find(*at).unwrap();
+                assert!(error.kind() == *kind && error.offset() == place, "{text}: {:?} at {}, not {:?} at {place}", error.kind(), error.offset(), kind);
+            }
+        }
+    }
+}
 
 #[test]
 #[partial]
@@ -18,4 +92,531 @@ fn places_count_lines_and_characters() {
         assert!(place_in(text, &lines, at) == place);
     }
     assert!(place_in(text, &lines, 100) == (5, 2));
+}
+
+#[test]
+#[partial]
+fn a_tree_has_what_the_text_has() {
+    check_trees(&[
+        ("<a/>", "a[]"),
+        ("<a></a >", "a[]"),
+        ("<a b='1' c = \"2\"><d/>x<e>y</e></a>", "a(b=1)(c=2)[d[]'x'e['y']]"),
+        ("<!-- c --><?p d ?><a/><!----><?q?>\n", "# c #?p d ?a[]##?q ?"),
+        ("<a>x<!-- - -->y<?p?>z<?p d ?></a>", "a['x'# - #'y'?p ?'z'?p d ?]"),
+        ("<a> <b/>\n</a>", "a[' 'b[]'\n']"),
+        ("<é·1><_-.b/></é·1>", "é·1[_-.b[]]"),
+        ("<\u{37f}/>", "\u{37f}[]"),
+        ("<!DOCTYPE a><a/>", "a[]"),
+        ("<!DOCTYPE b SYSTEM 'x\">' ><a/>", "a[]"),
+    ]);
+}
+
+#[test]
+#[partial]
+fn text_is_put_together() {
+    check_trees(&[
+        ("<a>x&lt;&#65;&#x42;&amp;&gt;&quot;&apos;y</a>", "a['x<AB&>\"'y']"),
+        ("<a>x<![CDATA[<b>&amp;]] ]]]>y</a>", "a['x<b>&amp;]] ]y']"),
+        ("<a><![CDATA[]]></a>", "a[]"),
+        ("<a><![CDATA[x]]><![CDATA[y]]></a>", "a['xy']"),
+        ("<a>&#x1F600;&#13;</a>", "a['\u{1f600}\r']"),
+        ("<a>]] ></a>", "a[']] >']"),
+        ("<a><b>1</b>2<b>3</b></a>", "a[b['1']'2'b['3']]"),
+    ]);
+}
+
+#[test]
+#[partial]
+fn line_ends_are_line_feeds() {
+    check_trees(&[
+        ("<a>1\r\n2\r3\r\r\n4\n</a>", "a['1\n2\n3\n\n4\n']"),
+        ("<a><![CDATA[1\r\n2\r]]>x<!--\r\n--><?p 1\r2?></a>", "a['1\n2\nx'#\n#?p 1\n2?]"),
+        ("<a b='1\r\n2\r3\n4\t5'/>", "a(b=1 2 3 4 5)[]"),
+        ("<!DOCTYPE a [<!ENTITY e '1\r\n2\r3&#13;'>]><a>&e;</a>", "a['1\n2\n3\r']"),
+    ]);
+}
+
+#[test]
+#[partial]
+fn values_are_normalized() {
+    check_trees(&[
+        ("<a b='&#10;&#9;&#13; \n'/>", "a(b=\n\t\r  )[]"),
+        ("<a b='&lt;&amp;&quot;'/>", "a(b=<&\")[]"),
+        ("<a b=' x  y '/>", "a(b= x  y )[]"),
+        ("<!DOCTYPE a [<!ATTLIST a b NMTOKENS #IMPLIED c CDATA #IMPLIED>]><a b=' x  y\n' c=' x  y '/>", "a(b=x y)(c= x  y )[]"),
+        ("<!DOCTYPE a [<!ATTLIST a b (x|y) #IMPLIED>]><a b=' x&#32; '/>", "a(b=x)[]"),
+        ("<!DOCTYPE a [<!ATTLIST a b IDREFS #IMPLIED>]><a b='  ab  cd '/>", "a(b=ab cd)[]"),
+        ("<!DOCTYPE a [<!ATTLIST a b ID #IMPLIED>]><a b=' &#10; '/>", "a(b=\n)[]"),
+        ("<!DOCTYPE a [<!ENTITY e 'x\ny&#38;#10;'>]><a b='&e;'/>", "a(b=x y\n)[]"),
+        // The type is that of this element's attribute, and its first declaration counts.
+        ("<!DOCTYPE a [<!ATTLIST b b ID #IMPLIED>]><a b=' x'/>", "a(b= x)[]"),
+        ("<!DOCTYPE a [<!ATTLIST a b CDATA #IMPLIED><!ATTLIST a b ID #IMPLIED>]><a b=' x'/>", "a(b= x)[]"),
+    ]);
+}
+
+#[test]
+#[partial]
+fn tags_have_to_be_whole() {
+    check_errors(&[
+        ("<a b='1'></b>", MismatchedTag, "</b>"),
+        ("<a><b></a></b>", MismatchedTag, "</a>"),
+        ("<a></A>", MismatchedTag, "</A>"),
+        ("</a>", MismatchedTag, "</a>"),
+        ("<a b/>", InvalidTag, "/>"),
+        ("<a b=1/>", InvalidTag, "1/>"),
+        ("<a b='1'c='2'/>", InvalidTag, "c="),
+        ("<a / >", InvalidTag, "/ >"),
+        ("<a></a b='1'>", InvalidTag, "b='1'"),
+        ("<a b='<'/>", MarkupInValue, "<'"),
+        ("<a b='1' c='' b='2'/>", RepeatedAttribute, "b='2'"),
+        ("<a>< b/></a>", InvalidMarkup, "< b"),
+        ("<a><1/></a>", InvalidMarkup, "<1"),
+        ("<a><!b></a>", InvalidMarkup, "<!b"),
+        ("<a><b></b>", UnclosedElement, "<a>"),
+        ("<a>x", UnclosedElement, "<a>"),
+        ("<\u{d7}/>", InvalidMarkup, "<"),
+        ("<a \u{b7}='1'/>", InvalidTag, "\u{b7}"),
+    ]);
+    for text in ["<a b='1", "<a><b", "<a></a", "<a><!-- ", "<a><![CDATA[ ", "<a><?p ", "<!DOCTYPE a [", "<!DOCTYPE a", "<!-- "] {
+        let error = parse(text.as_bytes()).err().unwrap();
+        assert!(error.kind() == UnexpectedEnd && error.offset() == text.len(), "{text}: {error:?}");
+    }
+}
+
+#[test]
+#[partial]
+fn a_document_has_one_root() {
+    check_errors(&[
+        ("<a/><b/>", OutsideRoot, "<b/>"),
+        ("<a/>x", OutsideRoot, "x"),
+        ("x<a/>", OutsideRoot, "x"),
+        ("<a/>&#32;", OutsideRoot, "&"),
+        ("<a/><!DOCTYPE a>", OutsideRoot, "<!DOCTYPE"),
+        ("<![CDATA[]]><a/>", InvalidMarkup, "<!["),
+        ("<!DOCTYPE a><!DOCTYPE a><a/>", InvalidMarkup, "<!DOCTYPE a><a"),
+    ]);
+    for text in ["", " \n", "<!-- c -->", "<?xml version='1.0'?>", "<!DOCTYPE a>"] {
+        let error = parse(text.as_bytes()).err().unwrap();
+        assert!(error.kind() == NoRoot && error.offset() == text.len(), "{text}: {error:?}");
+    }
+}
+
+#[test]
+#[partial]
+fn other_markup_has_its_rules() {
+    check_errors(&[
+        ("<a><!-- x -- y --></a>", InvalidComment, "-- y"),
+        ("<a><!-- x ---></a>", InvalidComment, "--->"),
+        ("<a><?p!d?></a>", InvalidInstruction, "!d"),
+        ("<a><? p?></a>", InvalidName, " p?>"),
+        ("<a><?XmL d?></a>", MisplacedDeclaration, "XmL"),
+        (" <?xml version='1.0'?><a/>", MisplacedDeclaration, "xml"),
+        ("<a>x]]>y</a>", CdataEndInText, "]]>"),
+        ("<a>& b</a>", InvalidReference, "&"),
+        ("<a>&b</a>", InvalidReference, "&"),
+        ("<a>&;</a>", InvalidReference, "&"),
+        ("<a>&#;</a>", InvalidReference, "&"),
+        ("<a>&#x;</a>", InvalidReference, "&"),
+        ("<a>&#X41;</a>", InvalidReference, "&"),
+        ("<a>&#6a;</a>", InvalidReference, "&"),
+        ("<a>&#0;</a>", InvalidReference, "&"),
+        ("<a>&#8;</a>", InvalidReference, "&"),
+        ("<a>&#xD800;</a>", InvalidReference, "&"),
+        ("<a>&#xFFFE;</a>", InvalidReference, "&"),
+        ("<a>&#x110000;</a>", InvalidReference, "&"),
+        ("<a>&#4294967361;</a>", InvalidReference, "&"),
+        ("<a b='x&#1;'/>", InvalidReference, "&"),
+        ("<a>&AMP;</a>", UnknownEntity, "&"),
+        ("<a b='x&nbsp;'/>", UnknownEntity, "&"),
+    ]);
+}
+
+#[test]
+#[partial]
+fn some_characters_are_in_no_document() {
+    check_errors(&[
+        ("<a>\u{1}</a>", InvalidCharacter, "\u{1}"),
+        ("<a>\u{0}</a>", InvalidCharacter, "\u{0}"),
+        ("<a><!-- \u{1f} --></a>", InvalidCharacter, "\u{1f}"),
+        ("<a b='\u{fffe}'/>", InvalidCharacter, "\u{fffe}"),
+        ("<a>\u{ffff}</a>", InvalidCharacter, "\u{ffff}"),
+    ]);
+    check_trees(&[("<a>\u{7f}\u{85}\u{fffd}\u{10ffff}</a>", "a['\u{7f}\u{85}\u{fffd}\u{10ffff}']")]);
+}
+
+#[test]
+#[partial]
+fn names_are_in_their_namespaces() {
+    check_trees(&[
+        ("<a xmlns='u'><b/><c xmlns=''><d/></c><e/></a>", "{u}a[{u}b[]c[d[]]{u}e[]]"),
+        ("<p:a xmlns:p='u' p:b='1' c='2'/>", "{u}p:a(p:b=1)(c=2)[]"),
+        ("<a xmlns:p='u'><b xmlns:p='v'><p:c/></b><p:c/></a>", "a[b[{v}p:c[]]{u}p:c[]]"),
+        ("<a xmlns:p='u'><b xmlns:p='v'/><p:c/></a>", "a[b[]{u}p:c[]]"),
+        ("<a xml:lang='en'/>", "a(xml:lang=en)[]"),
+        ("<a xmlns:xml='http://www.w3.org/XML/1998/namespace' xml:lang='en'/>", "a(xml:lang=en)[]"),
+        ("<a xmlns='u' xmlns:p='u' b='1' p:b='2'/>", "{u}a(b=1)(p:b=2)[]"),
+        ("<a xmlns='u&amp;&#118;'/>", "{u&v}a[]"),
+        // Names are compared as they are, not as addresses.
+        ("<a xmlns:p='U' xmlns:q='u' p:b='1' q:b='2'/>", "a(p:b=1)(q:b=2)[]"),
+    ]);
+    check_errors(&[
+        ("<p:a/>", UnboundPrefix, "p:a"),
+        ("<a p:b='1'/>", UnboundPrefix, "p:b"),
+        ("<a><b xmlns:p='u'/><p:c/></a>", UnboundPrefix, "p:c"),
+        ("<a xmlns:p=''/>", InvalidNamespace, "xmlns:p"),
+        ("<a xmlns:xmlns='u'/>", InvalidNamespace, "xmlns:xmlns"),
+        ("<a xmlns:xml='u'/>", InvalidNamespace, "xmlns:xml"),
+        ("<a xmlns:p='http://www.w3.org/XML/1998/namespace'/>", InvalidNamespace, "xmlns:p"),
+        ("<a xmlns='http://www.w3.org/XML/1998/namespace'/>", InvalidNamespace, "xmlns"),
+        ("<a xmlns='http://www.w3.org/2000/xmlns/'/>", InvalidNamespace, "xmlns"),
+        ("<xmlns:a/>", InvalidNamespace, "xmlns:a"),
+        ("<a xmlns:p='u' xmlns:q='u' p:b='1' q:b='2'/>", RepeatedAttribute, "q:b"),
+        ("<a:b:c xmlns:a='u'/>", InvalidName, "a:b:c"),
+        ("<a :b='1'/>", InvalidName, ":b"),
+        ("<a xmlns:='1'/>", InvalidName, "xmlns:"),
+        ("<a xmlns:p='u' p:1='1'/>", InvalidName, "p:1"),
+        ("<a><?p:q?></a>", InvalidName, "p:q"),
+        ("<!DOCTYPE a [<!ENTITY p:q ''>]><a/>", InvalidName, "p:q"),
+        ("<!DOCTYPE a [<!NOTATION p:q SYSTEM ''>]><a/>", InvalidName, "p:q"),
+    ]);
+}
+
+#[test]
+#[partial]
+fn an_element_knows_its_place() {
+    let document = parse_str("<a xmlns:p='u' xmlns='d'><b p:x='1' x='2' xmlns:q='v'>t<c/>\n<d>w</d></b><c/></a>").unwrap();
+    let root = document.root();
+    let b = root.child("d", "b").unwrap();
+    assert!(root.child("", "b").is_none() && root.child("d", "d").is_none() && root.parent().is_none());
+    assert!(b.attribute("x") == Some("2") && b.attribute_ns("u", "x") == Some("1") && b.attribute("y").is_none());
+    assert!(b.attribute("q").is_none() && b.attributes().collect::<Vec<_>>().len() == 2 && b.declarations().collect::<Vec<_>>().len() == 1);
+    assert!(b.namespace_of("p") == Some("u") && b.namespace_of("q") == Some("v") && b.namespace_of("") == Some("d"));
+    let c = root.child("d", "c").unwrap();
+    assert!(c.namespace_of("q").is_none() && c.namespace_of("p") == Some("u"));
+    assert!(root.namespace_of("q").is_none() && root.namespace_of("xml") == Some("http://www.w3.org/XML/1998/namespace"));
+    assert!(root.namespace_of("xmlns") == Some("http://www.w3.org/2000/xmlns/"));
+    assert!(b.text() == "t\nw" && root.text() == "t\nw" && root.children().collect::<Vec<_>>().len() == 2 && b.nodes().collect::<Vec<_>>().len() == 4);
+    let names: Vec<&str> = root.descendants().map(|e| e.name()).collect();
+    assert!(names == ["b", "c", "d", "c"]);
+    let d = root.descendants().nth(2).unwrap();
+    assert!(d.parent().unwrap().name() == "b" && d.nodes().next().unwrap().parent().unwrap().name() == "d");
+    assert!(d.is("d", "d") && !d.is("", "d") && !d.is("d", "c"));
+}
+
+#[test]
+#[partial]
+fn everything_has_a_range() {
+    let text = "<!--c--><a b='1' xmlns:p='u'>x&#65;<b/><?p d?></a>\n";
+    let document = parse_str(text).unwrap();
+    let part = |range: (usize, usize)| text.get(range.0..range.1).unwrap();
+    let outer: Vec<&str> = document.nodes().map(|n| part(n.range())).collect();
+    assert!(outer == ["<!--c-->", "<a b='1' xmlns:p='u'>x&#65;<b/><?p d?></a>"]);
+    let inner: Vec<&str> = document.root().nodes().map(|n| part(n.range())).collect();
+    assert!(inner == ["x&#65;", "<b/>", "<?p d?>"]);
+    assert!(part(document.root().attributes().next().unwrap().range()) == "b='1'");
+    assert!(part(document.root().declarations().next().unwrap().range()) == "xmlns:p='u'");
+    assert!(Some(&part(document.root().range())) == outer.last() && document.text() == text && document.position(8) == (1, 9));
+}
+
+#[test]
+#[partial]
+fn entities_are_read_in_their_place() {
+    check_trees(&[
+        ("<!DOCTYPE a [<!ENTITY e 'one'><!ENTITY e 'two'><!-- ]> -->]><a b='&e;'>&e;</a>", "a(b=one)['one']"),
+        ("<!DOCTYPE a [<!ENTITY e '<b>x</b>y'>]><a>1&e;2</a>", "a['1'b['x']'y2']"),
+        ("<!DOCTYPE a [<!ENTITY f '[&e;]'><!ENTITY e '<b/>'>]><a>&f;&e;</a>", "a['['b[]']'b[]]"),
+        ("<!DOCTYPE a [<!ENTITY e ''>]><a>&e;</a>", "a[]"),
+        ("<!DOCTYPE a [<!ENTITY e '&lt;&#65;&amp;'>]><a b='&e;'>&e;</a>", "a(b=<A&)['<A&']"),
+        ("<!DOCTYPE a [<!ENTITY e '&#38;lt;&#60;b/>&#38;#38;'>]><a>&e;</a>", "a['<'b[]'&']"),
+        ("<!DOCTYPE a [<!ENTITY e '<p:b/>'>]><a><c xmlns:p='u'>&e;</c><c xmlns:p='v'>&e;</c></a>", "a[c[{u}p:b[]]c[{v}p:b[]]]"),
+        ("<!DOCTYPE a [<!ENTITY lt '&#38;#60;'><!ENTITY gt '>'><!ENTITY amp '&#38;#x26;'>]><a>&lt;</a>", "a['<']"),
+        ("<!DOCTYPE a [<!ENTITY e SYSTEM 'x'><!ENTITY f PUBLIC 'p' 'x' NDATA n>]><a/>", "a[]"),
+        // What an entity holds is looked at where it is referred to.
+        ("<!DOCTYPE a [<!ENTITY e '<b>'>]><a/>", "a[]"),
+        ("<!DOCTYPE a [<!ENTITY e '\"'>]><a b=\"&e;\"/>", "a(b=\")[]"),
+    ]);
+    check_errors(&[
+        ("<!DOCTYPE a [<!ENTITY e '<b>'>]><a>&e;</b></a>", EntityNotWhole, "&e;"),
+        ("<!DOCTYPE a [<!ENTITY e '</a>'>]><a>&e;", EntityNotWhole, "&e;"),
+        ("<!DOCTYPE a [<!ENTITY e '</a><a>'>]><a>&e;</a>", EntityNotWhole, "&e;"),
+        ("<!DOCTYPE a [<!ENTITY e '<b'>]><a>&e;/></a>", EntityNotWhole, "&e;"),
+        ("<!DOCTYPE a [<!ENTITY e '<!-- '>]><a>&e; --></a>", EntityNotWhole, "&e;"),
+        ("<!DOCTYPE a [<!ENTITY f '<b>&e;'><!ENTITY e '</b>'>]><a>&f;</a>", EntityNotWhole, "&f;"),
+        ("<!DOCTYPE a [<!ENTITY e '&#38;'>]><a>&e;</a>", InvalidReference, "&e;"),
+        ("<!DOCTYPE a [<!ENTITY e 'x&#38;'>]><a>&e;#65;</a>", InvalidReference, "&e;"),
+        ("<!DOCTYPE a [<!ENTITY e ']]&#62;'>]><a>&e;</a>", CdataEndInText, "&e;"),
+        ("<!DOCTYPE a [<!ENTITY e 'x<b/>'>]><a b='1&e;'/>", MarkupInValue, "&e;"),
+        ("<!DOCTYPE a [<!ENTITY e '&#60;'>]><a b='&e;'/>", MarkupInValue, "&e;"),
+        ("<!DOCTYPE a [<!ENTITY e '&#38;e;'>]><a>&e;</a>", RecursiveEntity, "&e;<"),
+        ("<!DOCTYPE a [<!ENTITY e '&f;'><!ENTITY f '&e;'>]><a>x&f;</a>", RecursiveEntity, "&f;<"),
+        ("<!DOCTYPE a [<!ENTITY e '&f;'><!ENTITY f '&e;'>]><a b='x&f;'/>", RecursiveEntity, "&f;'/"),
+        ("<!DOCTYPE a [<!ENTITY lt '<'>]><a/>", InvalidDoctype, "lt"),
+        ("<!DOCTYPE a [<!ENTITY amp '&'>]><a/>", InvalidReference, "&"),
+        ("<!DOCTYPE a [<!ENTITY gt 'x'>]><a/>", InvalidDoctype, "gt"),
+    ]);
+}
+
+#[test]
+#[partial]
+fn what_an_entity_made_stands_at_its_reference() {
+    let text = "<!DOCTYPE a [<!ENTITY e '<b x=\"1\">&f;</b>t'><!ENTITY f '<c/>'>]><a>12&e;34</a>";
+    let document = parse_str(text).unwrap();
+    let at = text.find("&e;34").unwrap();
+    let whole = (at, at + 3);
+    let b = document.root().child("", "b").unwrap();
+    let c = b.child("", "c").unwrap();
+    assert!(b.range() == whole && c.range() == whole && b.attributes().next().unwrap().range() == whole);
+    let ranges: Vec<(usize, usize)> = document.root().nodes().map(|n| n.range()).collect();
+    assert!(ranges == [(at - 2, at), whole, (at, at + 5)]);
+}
+
+#[test]
+#[partial]
+fn nothing_outside_of_the_text_is_read() {
+    check_trees(&[
+        ("<!DOCTYPE a SYSTEM 'file:///etc/passwd'><a/>", "a[]"),
+        ("<!DOCTYPE a PUBLIC '-//W3C//DTD SVG 1.1//EN' 'http://example.org/x.dtd'><a/>", "a[]"),
+        ("<!DOCTYPE a [<!ENTITY % p SYSTEM 'x'>%p;<!ATTLIST a b CDATA '1'>]><a/>", "a[]"),
+        ("<?xml version='1.0' standalone='yes'?><!DOCTYPE a [<!ENTITY % p SYSTEM 'x'>%p;<!ATTLIST a b CDATA '1'>]><a/>", "a(b=1+)[]"),
+        ("<!DOCTYPE a [%p;<!ATTLIST a b CDATA '1&x;'>]><a/>", "a[]"),
+    ]);
+    check_errors(&[
+        ("<!DOCTYPE a [<!ENTITY e SYSTEM 'file:///etc/passwd'>]><a>&e;</a>", ExternalEntity, "&e;"),
+        ("<!DOCTYPE a [<!ENTITY e PUBLIC 'p' 'x'>]><a b='&e;'/>", ExternalEntity, "&e;"),
+        ("<!DOCTYPE a [<!ENTITY f '&e;'><!ENTITY e SYSTEM 'x'>]><a>&f;</a>", ExternalEntity, "&f;"),
+        ("<!DOCTYPE a [<!ENTITY e SYSTEM 'x' NDATA n>]><a>&e;</a>", UnparsedEntity, "&e;"),
+        ("<!DOCTYPE a SYSTEM 'x'><a>&nbsp;</a>", UnknownEntity, "&"),
+        ("<!DOCTYPE a [<!ENTITY % p SYSTEM 'x'>%p;<!ENTITY e 'y'>]><a>&e;</a>", UnknownEntity, "&e;"),
+        ("<?xml version='1.0' standalone='yes'?><!DOCTYPE a [%p;]><a/>", UnknownEntity, "%p;"),
+        ("<!DOCTYPE a [%p;<!ATTLIST a b CDATA '<'>]><a/>", MarkupInValue, "<'"),
+        ("<!DOCTYPE a [%p;<!ATTLIST a b CDATA '&x'>]><a/>", InvalidReference, "&x"),
+    ]);
+    let document = parse_str("<!DOCTYPE b PUBLIC ' p\n q ' 'x y'><a/>").unwrap();
+    let doctype = document.doctype().unwrap();
+    assert!(doctype.name() == "b" && doctype.public_id() == Some("p q") && doctype.system_id() == Some("x y"));
+    assert!(parse_str("<a/>").unwrap().doctype().is_none());
+}
+
+#[test]
+#[partial]
+fn defaults_of_attributes_are_added() {
+    check_trees(&[
+        ("<!DOCTYPE a [<!ATTLIST a b CDATA ' 1 ' c ID #IMPLIED d NMTOKENS #FIXED ' 2  3 '>]><a c='4'/>", "a(c=4)(b= 1 +)(d=2 3+)[]"),
+        ("<!DOCTYPE a [<!ATTLIST a b CDATA '1'><!ATTLIST a b CDATA '2' c CDATA '3'>]><a><a b='4'/></a>", "a(b=1+)(c=3+)[a(b=4)(c=3+)[]]"),
+        ("<!DOCTYPE a [<!ATTLIST b xmlns CDATA 'u' xmlns:p CDATA 'v' p:c CDATA '1'>]><a><b/></a>", "a[{u}b(p:c=1+)[]]"),
+        ("<!DOCTYPE a [<!ENTITY e '1'><!ATTLIST a b CDATA '&e;&#10;'>]><a/>", "a(b=1\n+)[]"),
+        ("<!DOCTYPE a [<!ATTLIST p:a b CDATA '1'>]><p:a xmlns:p='u'><q:a xmlns:q='u'/></p:a>", "{u}p:a(b=1+)[{u}q:a[]]"),
+    ]);
+    check_errors(&[
+        ("<!DOCTYPE a [<!ATTLIST a b CDATA '&e;'><!ENTITY e '1'>]><a/>", UnknownEntity, "&e;"),
+        ("<!DOCTYPE a [<!ATTLIST a b CDATA '<'>]><a/>", MarkupInValue, "<'"),
+        ("<!DOCTYPE a [<!ATTLIST a p:b CDATA '1'>]><a/>", UnboundPrefix, "<a/>"),
+    ]);
+    let text = "<!DOCTYPE a [<!ATTLIST a b CDATA '1'>]><a >x</a>";
+    let range = parse_str(text).unwrap().root().attributes().next().unwrap().range();
+    assert!(text.get(range.0..range.1) == Some("<a >"));
+}
+
+#[test]
+#[partial]
+fn parameter_entities_stand_between_declarations() {
+    check_trees(&[
+        ("<!DOCTYPE a [<!ENTITY % p '<!ENTITY e \"1\">'>%p;<!ENTITY e '2'>]><a>&e;</a>", "a['1']"),
+        ("<!DOCTYPE a [<!ENTITY % q '&#37;p;'><!ENTITY % p '<!ATTLIST a b CDATA \"x\">'> %q; ]><a/>", "a(b=x+)[]"),
+        ("<!DOCTYPE a [<!ENTITY % p ' <!-- c --> <?i?> '>%p;%p;]><a/>", "a[]"),
+        // The first declaration counts, and a general entity may have the same name.
+        ("<!DOCTYPE a [<!ENTITY % p '<!ENTITY e \"1\">'><!ENTITY % p '<!ENTITY e \"2\">'><!ENTITY p '3'>%p;]><a>&e;&p;</a>", "a['13']"),
+    ]);
+    check_errors(&[
+        ("<!DOCTYPE a [<!ENTITY % p 'x'><!ENTITY e '%p;'>]><a/>", ParameterReference, "%p;"),
+        ("<!DOCTYPE a [<!ENTITY % p 'ANY'><!ELEMENT a %p;>]><a/>", ParameterReference, "%p;"),
+        ("<!DOCTYPE a [<!ENTITY e '100%'>]><a/>", ParameterReference, "%'"),
+        ("<!DOCTYPE a [<!ENTITY % p '<!ELEMENT a '>%p; ANY>]><a/>", EntityNotWhole, "%p;"),
+        ("<!DOCTYPE a [<!ENTITY % p ']'>%p;><a/>", InvalidDoctype, "%p;"),
+        ("<!DOCTYPE a [<!ENTITY % p '&#37;p;'>%p;]><a/>", RecursiveEntity, "%p;"),
+        ("<!DOCTYPE a [<!ENTITY % p '&#37;q;'><!ENTITY % q '&#37;p;'>%q;]><a/>", RecursiveEntity, "%q;"),
+        ("<!DOCTYPE a [<!ENTITY % p ''>% p;]><a/>", InvalidName, " p;"),
+        ("<!DOCTYPE a [<!ENTITY % p ''>%p ;]><a/>", InvalidDoctype, " ;"),
+    ]);
+}
+
+#[test]
+#[partial]
+fn declarations_have_their_grammar() {
+    let good = [
+        "<!ELEMENT a EMPTY>", "<!ELEMENT a ANY >", "<!ELEMENT a (#PCDATA)>", "<!ELEMENT a ( #PCDATA )*>", "<!ELEMENT a (#PCDATA | b|p:c )*>",
+        "<!ELEMENT a (b)>", "<!ELEMENT a (b?,c*,(d|e+)+)?>", "<!ELEMENT a ( ( b | c ) , d ) >", "<!ELEMENT a (((b)))>",
+        "<!ATTLIST a>", "<!ATTLIST a >", "<!ATTLIST a b CDATA #REQUIRED\nc IDREFS #IMPLIED d ENTITY #IMPLIED e ENTITIES #IMPLIED>",
+        "<!ATTLIST a b IDREF #IMPLIED c NMTOKEN '1' d (1| -x |y) #IMPLIED e NOTATION (n | m) #IMPLIED>",
+        "<!NOTATION n SYSTEM 'x'>", "<!NOTATION n PUBLIC \"it's\">", "<!NOTATION n PUBLIC 'x' 'y' >", "<!ENTITY % p SYSTEM 'x' >", "<!-- c --><?p d?>  ",
+    ];
+    for declaration in good {
+        let text = ["<!DOCTYPE a [", declaration, "] ><a/>"].concat();
+        assert!(parse_str(text.as_str()).is_ok(), "{declaration}");
+    }
+    let bad = [
+        "<!ELEMENT a>", "<!ELEMENT a >", "<!ELEMENT a empty>", "<!ELEMENT a ()>", "<!ELEMENT a (b,c|d)>", "<!ELEMENT a (b c)>", "<!ELEMENT a (b,)>",
+        "<!ELEMENT a (b>", "<!ELEMENT a b>", "<!ELEMENT a (b) *>", "<!ELEMENT a (b ?)>", "<!ELEMENT a (#PCDATA|b)>", "<!ELEMENT a (#PCDATA,b)*>",
+        "<!ELEMENT a (b|#PCDATA)*>", "<!ELEMENT a (#PCDATA)+>", "<!ELEMENT a ((b)>", "<!ELEMENT 1 ANY>", "<!ELEMENT p:q:r ANY>", "<!ELEMENTa ANY>",
+        "<!ELEMENT a (b)c>", "<!ELEMENT a (|b)>",
+        "<!ATTLIST>", "<!ATTLIST a b>", "<!ATTLIST a b CDATA>", "<!ATTLIST a b cdata #IMPLIED>", "<!ATTLIST a b CDATA IMPLIED>", "<!ATTLIST a b CDATA#IMPLIED>",
+        "<!ATTLIST a b CDATA #FIXED>", "<!ATTLIST a b CDATA #FIXED'1'>", "<!ATTLIST a b CDATA '1'c CDATA '2'>", "<!ATTLIST a b () #IMPLIED>",
+        "<!ATTLIST a b (x|) #IMPLIED>", "<!ATTLIST a b (x,y) #IMPLIED>", "<!ATTLIST a b (x)#IMPLIED>", "<!ATTLIST a b NOTATION(n) #IMPLIED>",
+        "<!ATTLIST a b NOTATION (1) #IMPLIED>", "<!ATTLIST a b NUTOKEN #IMPLIED>",
+        "<!ENTITY>", "<!ENTITY e>", "<!ENTITY e x>", "<!ENTITY e 'x' 'y'>", "<!ENTITY e'x'>", "<!ENTITY e SYSTEM>", "<!ENTITY e SYSTEM'x'>", "<!ENTITY e PUBLIC 'x'>",
+        "<!ENTITY e PUBLIC 'x''y'>", "<!ENTITY e PUBLIC '{' 'y'>", "<!ENTITY e SYSTEM 'x'NDATA n>", "<!ENTITY e SYSTEM 'x' NDATA>", "<!ENTITY e SYSTEM 'x' NDATA 'n'>",
+        "<!ENTITY % p SYSTEM 'x' NDATA n>", "<!ENTITY %p 'x'>", "<!ENTITY e 'x' NDATA n>", "<!ENTITY e 'a & b'>", "<!ENTITY e '&#0;'>", "<!ENTITY 1 'x'>",
+        "<!NOTATION n>", "<!NOTATION n 'x'>", "<!NOTATION n PUBLIC>", "<!NOTATION n SYSTEM>", "<!NOTATION n PUBLIC 'x''y'>", "<!NOTATION n PUBLIC 'x' y>",
+        "x", "<a/>", "&e;", "<![INCLUDE[]]>", "<!-- -- -->", "<?xml version='1.0'?>", "<!DOCTYPE a>", "<! ELEMENT a ANY>", "[",
+    ];
+    for declaration in bad {
+        let text = ["<!DOCTYPE a [", declaration, "]><a/>"].concat();
+        assert!(parse_str(text.as_str()).is_err(), "{declaration}");
+    }
+    let heads = ["<!DOCTYPE>", "<!DOCTYPE >", "<!DOCTYPE a b>", "<!doctype a>", "<!DOCTYPE a SYSTEM>", "<!DOCTYPE a PUBLIC 'x'>", "<!DOCTYPE a [] SYSTEM 'x'>",
+        "<!DOCTYPE a []x>", "<!DOCTYPEa>", "<!DOCTYPE 1>", "<!DOCTYPE a:b:c>", "<!DOCTYPE a SYSTEM 'x' 'y'>"];
+    for head in heads {
+        let text = [head, "<a/>"].concat();
+        assert!(parse_str(text.as_str()).is_err(), "{head}");
+    }
+}
+
+#[test]
+#[partial]
+fn the_declaration_has_its_order() {
+    for good in ["<?xml version='1.0'?>", "<?xml version = \"1.7\" ?>", "<?xml version='1.1' encoding='utf-8' standalone='no' ?>\n", "<?xml\nversion='1.0' standalone='yes'?>"] {
+        assert!(parse([good, "<a/>"].concat().as_bytes()).is_ok(), "{good}");
+    }
+    let bad = ["<?xml?>", "<?xml ?>", "<?xml version='2.0'?>", "<?xml version='1.'?>", "<?xml version='1.0a'?>", "<?xml version=1.0?>", "<?xml version='1.0'encoding='utf-8'?>",
+        "<?xml encoding='utf-8'?>", "<?xml version='1.0' standalone='yes' encoding='utf-8'?>", "<?xml version='1.0' standalone='YES'?>", "<?xml version='1.0' x='y'?>",
+        "<?xml version='1.0' encoding=''?>", "<?xml version='1.0' encoding='8x'?>", "<?xml version='1.0' encoding='x y'?>", "<?xml version='1.0'>", "<?XML version='1.0'?>"];
+    for bad in bad {
+        let error = parse([bad, "<a/>"].concat().as_bytes()).err().unwrap();
+        assert!(matches!(error.kind(), InvalidDeclaration | MisplacedDeclaration | InvalidName | InvalidInstruction), "{bad}: {error:?}");
+    }
+    // Every 1.x is read as 1.0: a control character that 1.1 has is still refused.
+    assert!(parse(b"<?xml version='1.1'?><a>&#1;</a>").err().unwrap().kind() == InvalidReference);
+}
+
+/// `text` in UTF-16, after a byte order mark or without.
+#[partial]
+fn wide(text: &str, is_little: bool, has_mark: bool) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let marked = if has_mark { ["\u{feff}", text].concat() } else { text.to_string() };
+    for unit in marked.encode_utf16() {
+        let bytes = if is_little { unit.to_le_bytes() } else { unit.to_be_bytes() };
+        out.push(bytes[0]);
+        out.push(bytes[1]);
+    }
+    out
+}
+
+#[test]
+#[partial]
+fn encodings_are_found() {
+    let text = "<é>\u{1f600}</é>";
+    for is_little in [true, false] {
+        assert!(shown(&parse(&wide(text, is_little, true)).unwrap()) == "é['\u{1f600}']");
+        let declared = ["<?xml version='1.0' encoding='UTF-16'?>", text].concat();
+        assert!(parse(&wide(declared.as_str(), is_little, true)).is_ok() && parse(&wide(declared.as_str(), is_little, false)).is_ok());
+        for (name, fits) in [("utf-16le", is_little), ("UTF-16BE", !is_little), ("UTF-8", false)] {
+            let declared = ["<?xml version='1.0' encoding='", name, "'?><a/>"].concat();
+            let result = parse(&wide(declared.as_str(), is_little, true));
+            assert!(if fits { result.is_ok() } else { result.err().unwrap().kind() == EncodingMismatch });
+        }
+    }
+    assert!(shown(&parse(b"\xef\xbb\xbf<a/>").unwrap()) == "a[]" && parse_str("\u{feff}<a/>").unwrap().text() == "<a/>");
+    let latin = b"<?xml version='1.0' encoding='ISO-8859-1'?><a>\xe9</a>";
+    let error = parse(latin).err().unwrap();
+    assert!(error.kind() == UnsupportedEncoding && error.offset() == 30);
+    let decoded: String = latin.iter().map(|&b| b as char).collect();
+    assert!(parse_str(decoded.as_str()).unwrap().root().text() == "é");
+    assert!(parse(b"<?xml version='1.0' encoding='UTF-16'?><a/>").err().unwrap().kind() == EncodingMismatch);
+    for (bytes, at) in [(&b"<a>\xff</a>"[..], 3), (b"\xef\xbb\xbf<a>\xc3</a>", 6), (b"\xff\xfe<\0a", 4), (b"\xfe\xff\0<\xdc\0\0a", 4), (b"\xfe\xff\0<\xd8\0\0a", 4)] {
+        let error = parse(bytes).err().unwrap();
+        assert!(error.kind() == InvalidEncoding && error.offset() == at, "{bytes:?}: {error:?}");
+    }
+}
+
+#[test]
+#[partial]
+fn an_error_tells_the_place() {
+    let text = "<a>\n  <é b='\u{1f600}'/>\r\n &x;</a>";
+    let error = parse(text.as_bytes()).err().unwrap();
+    assert!(error.to_string() == "line 3, column 2: a reference to an entity that the document does not declare");
+    assert!((error.line(), error.column(), error.offset()) == (3, 2, text.find("&x;").unwrap()));
+    // A byte order mark counts among the bytes, not among the characters.
+    let marked = parse(["\u{feff}", text].concat().as_bytes()).err().unwrap();
+    assert!((marked.line(), marked.column(), marked.offset()) == (3, 2, error.offset().saturating_add(3)));
+    let decoded = parse_str(["\u{feff}", text].concat().as_str()).err().unwrap();
+    assert!(decoded == marked);
+    let units = text.split("&x;").next().unwrap().encode_utf16().collect::<Vec<u16>>().len();
+    for is_little in [true, false] {
+        let wide = parse(&wide(text, is_little, true)).err().unwrap();
+        assert!((wide.line(), wide.column(), wide.offset()) == (3, 2, units.saturating_mul(2).saturating_add(2)));
+    }
+    let far = parse_str(["\n".repeat(1234).as_str(), "x"].concat().as_str()).err().unwrap();
+    assert!(far.to_string() == "line 1235, column 1: text or an element outside of the root element");
+}
+
+#[test]
+#[partial]
+fn nesting_has_a_limit() {
+    let nested = |depth: usize| ["<a>".repeat(depth), "</a>".repeat(depth)].concat();
+    assert!(parse_str(nested(crate::MAX_DEPTH).as_str()).is_ok());
+    let error = parse_str(nested(crate::MAX_DEPTH + 1).as_str()).err().unwrap();
+    assert!(error.kind() == TooDeep && error.offset() == 3 * crate::MAX_DEPTH);
+    assert!(Options::new().max_depth(2).parse_str("<a><b/><b/></a>").is_ok());
+    assert!(Options::new().max_depth(2).parse_str("<a><b><c/></b></a>").err().unwrap().kind() == TooDeep);
+    assert!(Options::new().max_depth(20_000).parse_str(nested(20_000).as_str()).is_ok());
+}
+
+/// Ten entities, each of which refers ten times to the one before it, and the first is `text`.
+#[partial]
+fn laughs(text: &str) -> String {
+    let mut out = ["<!DOCTYPE a [<!ENTITY e0 '", text, "'>"].concat();
+    for i in 1..10 {
+        let before = ["&e", (i - 1).to_string().as_str(), ";"].concat();
+        out.push_str(["<!ENTITY e", i.to_string().as_str(), " '", before.repeat(10).as_str(), "'>"].concat().as_str());
+    }
+    out.push_str("]>");
+    out
+}
+
+#[test]
+#[partial]
+fn entities_make_no_more_than_the_limit() {
+    for text in ["lol", "", "<b/>"] {
+        let bomb = [laughs(text).as_str(), "<a>&e9;</a>"].concat();
+        let error = parse_str(bomb.as_str()).err().unwrap();
+        assert!(error.kind() == TooMuchExpansion && error.offset() == bomb.find("&e9;<").unwrap());
+    }
+    assert!(parse_str([laughs("lol").as_str(), "<a b='&e9;'/>"].concat().as_str()).err().unwrap().kind() == TooMuchExpansion);
+    assert!(parse_str([laughs("lol").as_str(), "<a>&e3;</a>"].concat().as_str()).unwrap().root().text().len() == 3000);
+    // 100 references to 100 bytes count as 116 each.
+    let long = "x".repeat(100);
+    let text = ["<!DOCTYPE a [<!ENTITY e '", long.as_str(), "'>]><a>", "&e;".repeat(100).as_str(), "</a>"].concat();
+    assert!(Options::new().max_expanded(11_600usize.saturating_sub(text.len())).parse_str(text.as_str()).is_ok());
+    assert!(Options::new().max_expanded(11_599usize.saturating_sub(text.len())).parse_str(text.as_str()).err().unwrap().kind() == TooMuchExpansion);
+    // So do 100 defaults of 100 elements, 16 each, whether the elements have those attributes or not.
+    let mut declared = String::from("<!DOCTYPE a [<!ATTLIST b");
+    for i in 0..100 {
+        declared.push_str([" b", i.to_string().as_str(), " CDATA ''"].concat().as_str());
+    }
+    let text = [declared.as_str(), ">]><a>", "<b b1=''/>".repeat(100).as_str(), "</a>"].concat();
+    assert!(Options::new().max_expanded(160_000usize.saturating_sub(text.len())).parse_str(text.as_str()).is_ok());
+    assert!(Options::new().max_expanded(159_999usize.saturating_sub(text.len())).parse_str(text.as_str()).err().unwrap().kind() == TooMuchExpansion);
+    // And the texts of parameter entities.
+    let text = ["<!DOCTYPE a [<!ENTITY % p '", " ".repeat(100).as_str(), "'>", "%p;".repeat(100).as_str(), "]><a/>"].concat();
+    assert!(Options::new().max_expanded(11_600usize.saturating_sub(text.len())).parse_str(text.as_str()).is_ok());
+    assert!(Options::new().max_expanded(11_599usize.saturating_sub(text.len())).parse_str(text.as_str()).err().unwrap().kind() == TooMuchExpansion);
+}
+
+#[test]
+#[partial]
+fn a_document_type_can_be_refused() {
+    let options = Options::new().allow_doctype(false);
+    let error = options.parse_str("<!-- c --><!DOCTYPE a><a/>").err().unwrap();
+    assert!(error.kind() == DoctypeNotAllowed && error.offset() == 10);
+    assert!(options.parse(b"<a>&lt;</a>").is_ok() && options.allow_doctype(true).parse(b"<!DOCTYPE a><a/>").is_ok());
 }

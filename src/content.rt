@@ -4,10 +4,10 @@
 //! The root element and all that is in it (§3, §4.4), with its namespaces.
 
 use crate::doctype::{Declared, whole};
-use crate::document::{Binding, Buffer, EMPTY, Field, NONE, Record, Shape, Span, XML, XMLNS};
+use crate::document::{Binding, Buffer, EMPTY, Field, NONE, Record, Shape, Span, XML, XML_PREFIX, XMLNS, XMLNS_PREFIX};
 use crate::error::XmlErrorKind;
 use crate::scan::{Cursor, Fault, Reference, slice, starts_at};
-use crate::store::{Store, Texts, at, push_lines, put, short, split};
+use crate::store::{Name, Store, Texts, at, push_lines, put, short};
 use std::string::String;
 use std::vec::Vec;
 
@@ -38,8 +38,8 @@ struct Frame<'a> {
 
 /// An attribute of the tag that is being read.
 #[derive(Clone, Copy)]
-struct Written<'a> {
-    name: &'a str,
+struct Written {
+    name: Name,
     value: Span,
     start: usize,
     end: usize,
@@ -287,10 +287,12 @@ impl<'a, 's> Reader<'a, 's> {
             return Err(Fault { kind: XmlErrorKind::TooDeep, at: start });
         }
         self.store.end_text(self.parent());
-        let element = self.store.symbols.id(name);
+        let Some(symbols) = self.store.symbols.name(name) else {
+            return Err(Fault { kind: XmlErrorKind::InvalidName, at: name_at });
+        };
         self.tag = self.tag.saturating_add(1);
-        let (mut written, is_empty) = self.attributes(frame, element)?;
-        self.add_defaults(element, start, &mut written)?;
+        let (mut written, is_empty) = self.attributes(frame, symbols.whole)?;
+        self.add_defaults(symbols.whole, start, &mut written)?;
         let first = self.store.bindings.len();
         let scope = self.scope;
         for attribute in &written {
@@ -299,12 +301,10 @@ impl<'a, 's> Reader<'a, 's> {
         let bindings = (first, self.store.bindings.len());
         let range = self.range(frame, start);
         let node = short(self.store.nodes.len());
-        let Some((prefix, local)) = split(name) else { return Err(Fault { kind: XmlErrorKind::InvalidName, at: name_at }) };
-        if prefix == "xmlns" {
+        if symbols.prefix == XMLNS_PREFIX {
             return Err(Fault { kind: XmlErrorKind::InvalidNamespace, at: name_at });
         }
-        let prefix = self.store.symbols.id(prefix);
-        let namespace = self.namespace_of(prefix, name_at)?;
+        let namespace = self.namespace_of(symbols.prefix, name_at)?;
         let low = self.store.fields.len();
         self.push_fields(&written, frame, start)?;
         let record = Record {
@@ -313,8 +313,8 @@ impl<'a, 's> Reader<'a, 's> {
             after: node.saturating_add(1),
             start: short(range.0),
             end: short(range.1),
-            name: self.store.symbols.id(local),
-            prefix,
+            name: symbols.local,
+            prefix: symbols.prefix,
             namespace,
             text: Span { low: short(low), high: short(self.store.fields.len()), buffer: Buffer::Source },
             scope: self.scope,
@@ -329,8 +329,8 @@ impl<'a, 's> Reader<'a, 's> {
     }
 
     /// The attributes that a tag has itself, up to its end, and whether that is `/>`.
-    fn attributes(&mut self, frame: &mut Frame<'a>, element: u32) -> Result<(Vec<Written<'a>>, bool), Fault> {
-        let mut written: Vec<Written<'a>> = Vec::new();
+    fn attributes(&mut self, frame: &mut Frame<'a>, element: u32) -> Result<(Vec<Written>, bool), Fault> {
+        let mut written: Vec<Written> = Vec::new();
         // Each round takes an attribute.
         for _ in frame.cursor.at..frame.cursor.text.len() {
             let has_space = frame.cursor.space();
@@ -354,12 +354,14 @@ impl<'a, 's> Reader<'a, 's> {
             frame.cursor.space();
             let low = frame.cursor.at.saturating_add(1);
             let quoted = frame.cursor.quoted(XmlErrorKind::InvalidTag)?;
-            let symbol = self.store.symbols.id(name);
-            if at(&self.tags, symbol) == self.tag {
+            let Some(name) = self.store.symbols.name(name) else {
+                return Err(Fault { kind: XmlErrorKind::InvalidName, at: start });
+            };
+            if at(&self.tags, name.whole) == self.tag {
                 return Err(Fault { kind: XmlErrorKind::RepeatedAttribute, at: start });
             }
-            put(&mut self.tags, symbol, self.tag);
-            let is_tokenized = self.declared.is_tokenized(element, symbol);
+            put(&mut self.tags, name.whole, self.tag);
+            let is_tokenized = self.declared.is_tokenized(element, name.whole);
             let base = frame.base.saturating_add(low);
             let value = match self.store.value(&self.declared.entities, quoted, base, frame.buffer, is_tokenized) {
                 Ok(value) => value,
@@ -371,17 +373,16 @@ impl<'a, 's> Reader<'a, 's> {
     }
 
     /// Adds the attributes that the document type gives the element and its tag does not have (§3.3.2).
-    fn add_defaults(&mut self, element: u32, start: usize, written: &mut Vec<Written<'a>>) -> Result<(), Fault> {
+    fn add_defaults(&mut self, element: u32, start: usize, written: &mut Vec<Written>) -> Result<(), Fault> {
         let declared: &'a Declared = self.declared;
         for default in declared.defaults(element) {
             // Each one that is looked at counts, so that many defaults and many elements have a bound together.
             if let Err(kind) = self.store.spend(0) {
                 return Err(Fault { kind, at: start });
             }
-            let symbol = self.store.symbols.id(default.name.as_str());
-            if at(&self.tags, symbol) != self.tag {
+            if at(&self.tags, default.name.whole) != self.tag {
                 written.push(Written {
-                    name: default.name.as_str(),
+                    name: default.name,
                     value: default.value,
                     start,
                     end: start,
@@ -394,28 +395,20 @@ impl<'a, 's> Reader<'a, 's> {
     }
 
     /// Makes the declaration count that `attribute` is, if it is one (Namespaces §3).
-    fn bind(&mut self, attribute: &Written<'a>) -> Result<(), Fault> {
+    fn bind(&mut self, attribute: &Written) -> Result<(), Fault> {
+        let Some(prefix) = attribute.name.binds() else { return Ok(()) };
         let fault = Fault { kind: XmlErrorKind::InvalidNamespace, at: attribute.start };
-        let prefix = if attribute.name == "xmlns" {
-            ""
-        } else {
-            match split(attribute.name) {
-                Some(("xmlns", prefix)) => prefix,
-                _ => return Ok(()),
-            }
-        };
         let namespace = if attribute.namespace != NONE {
             attribute.namespace
         } else {
             self.store.symbols.id(self.texts.part(self.store.made.as_str(), attribute.value))
         };
-        if prefix == "xmlns" || namespace == XMLNS || (prefix == "xml") != (namespace == XML) {
+        if prefix == XMLNS_PREFIX || namespace == XMLNS || (prefix == XML_PREFIX) != (namespace == XML) {
             return Err(fault);
         }
-        if prefix.len() > 0 && namespace == EMPTY {
+        if prefix != EMPTY && namespace == EMPTY {
             return Err(fault);
         }
-        let prefix = self.store.symbols.id(prefix);
         let hidden = at(&self.bound, prefix);
         let index = short(self.store.bindings.len());
         self.store.bindings.push(Binding { prefix, namespace, outer: self.scope, hidden });
@@ -425,33 +418,29 @@ impl<'a, 's> Reader<'a, 's> {
     }
 
     /// The namespace that the symbol of a prefix stands for here.
-    fn namespace_of(&mut self, prefix: u32, name_at: usize) -> Result<u32, Fault> {
+    fn namespace_of(&self, prefix: u32, name_at: usize) -> Result<u32, Fault> {
         if let Some(binding) = self.store.bindings.get(at(&self.bound, prefix) as usize) {
             return Ok(binding.namespace);
         }
         if prefix == EMPTY {
             return Ok(EMPTY);
         }
-        if prefix == self.store.symbols.id("xml") {
+        if prefix == XML_PREFIX {
             return Ok(XML);
         }
         Err(Fault { kind: XmlErrorKind::UnboundPrefix, at: name_at })
     }
 
     /// Adds the attributes with their namespaces. No two may have one namespace and one name (Namespaces §6.3).
-    fn push_fields(&mut self, written: &Vec<Written<'a>>, frame: &Frame<'a>, tag_start: usize) -> Result<(), Fault> {
+    fn push_fields(&mut self, written: &Vec<Written>, frame: &Frame<'a>, tag_start: usize) -> Result<(), Fault> {
         let mut prefixed: Vec<(u32, u32, usize)> = Vec::new();
         for attribute in written {
-            let Some((prefix, local)) = split(attribute.name) else {
-                return Err(Fault { kind: XmlErrorKind::InvalidName, at: attribute.start });
-            };
-            let name = self.store.symbols.id(local);
-            let namespace = if attribute.name == "xmlns" || prefix == "xmlns" {
+            let Name { prefix, local: name, .. } = attribute.name;
+            let namespace = if attribute.name.binds().is_some() {
                 XMLNS
-            } else if prefix.len() == 0 {
+            } else if prefix == EMPTY {
                 EMPTY
             } else {
-                let prefix = self.store.symbols.id(prefix);
                 self.namespace_of(prefix, attribute.start)?
             };
             if namespace != XMLNS && namespace != EMPTY {
@@ -464,7 +453,6 @@ impl<'a, 's> Reader<'a, 's> {
             } else {
                 (attribute.start, attribute.end)
             };
-            let prefix = self.store.symbols.id(prefix);
             self.store.fields.push(Field {
                 name,
                 prefix,

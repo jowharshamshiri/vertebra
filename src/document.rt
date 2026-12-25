@@ -10,10 +10,12 @@ use std::vec::Vec;
 /// No node, no binding.
 pub(crate) const NONE: u32 = u32::MAX;
 
-/// The symbols that every document has, in this order: the empty text, and the two namespaces that are never declared.
+/// The symbols that every document has, in this order: the empty text, the two namespaces that are never declared, and their prefixes.
 pub(crate) const EMPTY: u32 = 0;
 pub(crate) const XML: u32 = 1;
 pub(crate) const XMLNS: u32 = 2;
+pub(crate) const XML_PREFIX: u32 = 3;
+pub(crate) const XMLNS_PREFIX: u32 = 4;
 pub(crate) const XML_NAMESPACE: &str = "http://www.w3.org/XML/1998/namespace";
 pub(crate) const XMLNS_NAMESPACE: &str = "http://www.w3.org/2000/xmlns/";
 

@@ -8,15 +8,15 @@ use crate::chars::{is_public_char, is_space};
 use crate::document::{Buffer, DoctypeText, NONE, Span};
 use crate::error::XmlErrorKind;
 use crate::scan::{Cursor, Fault, Reference, has_byte, slice, starts_at};
-use crate::store::{Entities, EntityKind, Store, at, push_lines, push_words, put, short, split};
+use crate::store::{Entities, EntityKind, Name, Store, at, push_lines, push_words, put, short, split};
 use std::collections::BTreeMap;
 use std::string::String;
 use std::vec::Vec;
 
 /// An attribute that an element gets if its tag has none of that name.
-#[derive(Drop)]
+#[derive(Clone, Copy)]
 pub(crate) struct Default {
-    pub(crate) name: String,
+    pub(crate) name: Name,
     pub(crate) value: Span,
     /// The value's symbol, if the attribute is a namespace declaration, else NONE.
     pub(crate) namespace: u32,
@@ -303,14 +303,16 @@ impl Subset {
             if !has_space {
                 break;
             }
-            let name = qualified(cursor)?;
+            let name_at = cursor.at;
+            let Some(name) = store.symbols.name(qualified(cursor)?) else {
+                return Err(Fault { kind: XmlErrorKind::InvalidName, at: name_at });
+            };
             cursor.expect_space(WRONG)?;
             let is_tokenized = attribute_type(cursor)?;
             cursor.expect_space(WRONG)?;
-            let attribute = store.symbols.id(name);
-            let is_new = !self.is_cut && !self.declared.types.contains_key(&(element, attribute));
+            let is_new = !self.is_cut && !self.declared.types.contains_key(&(element, name.whole));
             if is_new {
-                self.declared.types.insert((element, attribute), is_tokenized);
+                self.declared.types.insert((element, name.whole), is_tokenized);
             }
             if cursor.eat("#REQUIRED") || cursor.eat("#IMPLIED") {
                 continue;
@@ -347,9 +349,8 @@ impl Subset {
                 Span { low: short(from), high: short(store.made.len()), buffer: Buffer::Made }
             };
             if is_new {
-                let is_binding = name == "xmlns" || name.starts_with("xmlns:");
-                let namespace = if is_binding { store.symbols.id(value.as_str()) } else { NONE };
-                self.add_default(element, Default { name: String::from(name), value: span, namespace });
+                let namespace = if name.binds().is_some() { store.symbols.id(value.as_str()) } else { NONE };
+                self.add_default(element, Default { name, value: span, namespace });
             }
         }
         Err(cursor.fault(WRONG))
