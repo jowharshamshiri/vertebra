@@ -18,7 +18,7 @@ use std::process::ExitCode;
 use std::time::Instant;
 use vertebra::{Attribute, Document, Element, Kind, Nodes, XmlErrorKind, parse, parse_str};
 
-const CATALOGUES: [&str; 18] = [
+const CATALOGUES: [&str; 21] = [
     "xmltest/xmltest.xml",
     "japanese/japanese.xml",
     "sun/sun-valid.xml",
@@ -35,9 +35,12 @@ const CATALOGUES: [&str; 18] = [
     "eduni/misc/ht-bh.xml",
     "eduni/namespaces/1.0/rmt-ns10.xml",
     "eduni/namespaces/errata-1e/errata1e.xml",
-    // Some cases for XML 1.1 name a recommendation of 1.0 too.
+    // These are for XML 1.1, and only counted.
     "eduni/namespaces/1.1/rmt-ns11.xml",
     "eduni/xml-1.1/xml11.xml",
+    "ibm/xml-1.1/ibm_invalid.xml",
+    "ibm/xml-1.1/ibm_not-wf.xml",
+    "ibm/xml-1.1/ibm_valid.xml",
 ];
 
 struct Case {

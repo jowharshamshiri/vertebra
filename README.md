@@ -227,9 +227,20 @@ mark is not one. What is wrong within an entity is at the reference to it. An er
 
 - **Time** grows with the document, times the logarithm of its number of names. Many attributes, many or long namespaces, deep nesting, entities, and comments without an end have been
   tried: `conformance/` times 35 kinds of hard documents.
-@TIMES@
-- **Memory:** @MEMORY@
-- **Size:** @SIZE@
+  On one ordinary machine:
+
+  | Input | Time |
+  |---|---|
+  | 2.4 MB of text | 7 ms |
+  | A feed, 9 MB, 800,000 nodes | 95 ms |
+  | 200,000 attributes on one element, 2.1 MB | 66 ms |
+  | 200,000 namespaces declared on one element, 3.5 MB | 111 ms |
+  | 200,000 elements in each other, each with a namespace of its own, 4.9 MB | 133 ms |
+  | 200,000 entities, and as many references to the last, 5.9 MB | 74 ms |
+
+- **Memory:** the document once more, and for many small elements or attributes up to 20 times its length: 1.0 times for plain text, 6.4 for the feed above, 14 for `<b/>` again and again, 20 for
+  attributes with a namespace each. What entities and defaults make counts as length.
+- **Size:** a program that uses it is about 120 KB larger. There are no tables.
 
 ## What is proved
 
