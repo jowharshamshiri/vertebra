@@ -23,7 +23,7 @@ fn titles(feed: &[u8]) -> Result<Vec<String>, XmlError> {
 
 - **Nothing outside of the text is ever read:** no file, no address, no external entity, no external DTD. There is no option for it. See
   [What a document may refer to](#what-a-document-may-refer-to) for what a document with an external DTD then lacks.
-- **Entities cannot blow up.** What they make is [limited](#limits), so "billion laughs" is an error, soon.
+- **Entities cannot blow up.** What they make is [limited](#limits), so "billion laughs" is refused early.
 - **Proved:** every function ends, does not panic, stays in bounds and only allocates, whatever it is given. **Only tested:** that it accepts what the standard does and that
   the tree is right, on 1,868 cases of the W3C's suite. See [What is proved](#what-is-proved).
 
@@ -34,7 +34,7 @@ fn titles(feed: &[u8]) -> Result<Vec<String>, XmlError> {
 let settings = vertebra::parse(bytes)?;
 let port = settings.root().child("", "server").and_then(|server| server.attribute("port")).unwrap_or("8080");
 
-// The elements of one namespace, whatever prefix they have.
+// The elements of one namespace below the root, whatever prefix they have.
 let shapes = drawing.root().descendants().filter(|element| element.namespace() == "http://www.w3.org/2000/svg").count();
 
 // Where a file is wrong, for a person: "shapes.xml: line 3, column 14: the end tag does not match the start tag".
@@ -138,7 +138,7 @@ pub const MAX_LENGTH: usize = 536_870_912;
 
 ## Reading
 
-- **`parse`** takes bytes in UTF-8, or in UTF-16 with a byte order mark or a declaration right at the start. A declaration of another encoding is `UnsupportedEncoding`, and one that
+- **`parse`** takes bytes in UTF-8 or UTF-16. They are UTF-16 if they begin with its byte order mark, or with `<` in it, whether or not a declaration follows. A declaration of another encoding is `UnsupportedEncoding`, and one that
   the bytes contradict is `EncodingMismatch`.
 - **`parse_str`** takes text that is decoded already, and does not look at the encoding it declares. So a document in ISO-8859-1, whose bytes are the first 256 characters of Unicode, is read by
 
@@ -197,7 +197,7 @@ mark is not one. What is wrong within an entity is at the reference to it. An er
 | `InvalidEncoding` | The bytes are not UTF-8, or not UTF-16 where they begin so |
 | `UnsupportedEncoding`, `EncodingMismatch` | Another encoding is declared; UTF-16 is declared and it is UTF-8, or the other way round |
 | `InvalidCharacter` | A character that no document may have |
-| `InvalidDeclaration`, `MisplacedDeclaration` | `<?xml … ?>` is not as it has to be; it is not at the very start |
+| `InvalidDeclaration`, `MisplacedDeclaration` | `<?xml … ?>` is not as it has to be; it is not at the very start, or an instruction's target is `xml` in other letters |
 | `NoRoot`, `OutsideRoot` | There is no element; there is text or a second element outside of the first |
 | `UnexpectedEnd`, `UnclosedElement` | The document ends within markup; before an element does, whose place this is |
 | `InvalidMarkup` | A `<` that begins nothing |
@@ -238,7 +238,7 @@ mark is not one. What is wrong within an entity is at the reference to it. An er
   | 200,000 elements in each other, each with a namespace of its own, 4.9 MB | 133 ms |
   | 200,000 entities, and as many references to the last, 5.9 MB | 74 ms |
 
-- **Memory:** the document once more, and for many small elements or attributes up to 20 times its length: 1.0 times for plain text, 6.4 for the feed above, 14 for `<b/>` again and again, 20 for
+- **Memory,** the most in use while it reads, beside the bytes given: the document once more, and for many small elements or attributes up to 20 times its length: 1.0 times for plain text, 6.4 for the feed above, 14 for `<b/>` again and again, 20 for
   attributes with a namespace each. What entities and defaults make counts as length.
 - **Size:** a program that uses it is about 120 KB larger. There are no tables.
 
@@ -278,6 +278,7 @@ states. A program built with proofs off has only the tests.
 processor that does not read external entities. It checks all that they ask of a document's own text to be well formed, the whole of its document type included. Where it differs:
 
 - The limits above.
+- UTF-16 with neither a byte order mark nor a declaration is read, if it begins with `<`. The standard calls that a fatal error (§4.3.3).
 - A reference to an entity that it does not know, or does not read, is an error, even where the standard lets a processor pass over it.
 - In the text of a parameter entity, conditional sections (`<![INCLUDE[`) and references within a declaration are refused. The standard lets them be there, though not in the document itself.
 
