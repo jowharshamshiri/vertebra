@@ -1,0 +1,55 @@
+-- Copyright 2026 The vertebra contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- That the iterators end: each thing that one gives leaves fewer to look at.
+
+pub from Rattle.core.specs.Traits.Iterator use Lifted
+pub from Rattle.core.specs.Traits.Iterator.Ending use endless
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.core.specs.Traits.Iterator.Ending use Remaining
+from Rattle.vertebra.types use document-Attributes, document-Children, document-Descendants, document-Nodes
+from RattleGenerated.Prelude use None, Option, Some, ℕ, ⊤, ◌-◌, ◌<◌
+
+-- How many there are from one index to another.
+abbrev pub span : (at end : ℕ) → ℕ
+span at end = end - at
+
+abbrev pub Goes_on : {A : Type 0} → (at end : ℕ) → Option A → (next next_end : ℕ) → Type 0
+Goes_on _ _ None _ _ = ⊤
+Goes_on at end (Some _) next next_end = span next next_end < span at end
+
+abbrev pub Gives_node : {A : Type 0} → document-Nodes → Option A → document-Nodes → Type 0
+Gives_node before it after = Goes_on before.at before.end it after.at after.end
+
+abbrev pub nodes_left {ℓ} : {A : Type 0} → Remaining (Lifted {ℓ} (Gives_node {A = A}))
+nodes_left = record {
+  at_most = λ it. span it.at it.end;
+  shrinks = λ before x after step _. let it = step.lower in grind auto;
+}
+
+abbrev pub Gives_child : {A : Type 0} → document-Children → Option A → document-Children → Type 0
+Gives_child before it after = Goes_on before.nodes.at before.nodes.end it after.nodes.at after.nodes.end
+
+abbrev pub children_left {ℓ} : {A : Type 0} → Remaining (Lifted {ℓ} (Gives_child {A = A}))
+children_left = record {
+  at_most = λ it. span it.nodes.at it.nodes.end;
+  shrinks = λ before x after step _. let it = step.lower in grind auto;
+}
+
+abbrev pub Gives_descendant : {A : Type 0} → document-Descendants → Option A → document-Descendants → Type 0
+Gives_descendant before it after = Goes_on before.at before.end it after.at after.end
+
+abbrev pub descendants_left {ℓ} : {A : Type 0} → Remaining (Lifted {ℓ} (Gives_descendant {A = A}))
+descendants_left = record {
+  at_most = λ it. span it.at it.end;
+  shrinks = λ before x after step _. let it = step.lower in grind auto;
+}
+
+abbrev pub Gives_attribute : {A : Type 0} → document-Attributes → Option A → document-Attributes → Type 0
+Gives_attribute before it after = Goes_on before.at before.end it after.at after.end
+
+abbrev pub attributes_left {ℓ} : {A : Type 0} → Remaining (Lifted {ℓ} (Gives_attribute {A = A}))
+attributes_left = record {
+  at_most = λ it. span it.at it.end;
+  shrinks = λ before x after step _. let it = step.lower in grind auto;
+}

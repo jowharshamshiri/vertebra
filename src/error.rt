@@ -1,0 +1,160 @@
+// Copyright 2026 The vertebra contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Why a document is refused, and where.
+
+use std::error::Error;
+use std::fmt::{self, Display, Formatter};
+
+/// What is wrong.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum XmlErrorKind {
+    /// The bytes are not UTF-8, or not UTF-16 where they begin as UTF-16 does.
+    InvalidEncoding,
+    /// The document declares an encoding other than UTF-8 and UTF-16.
+    UnsupportedEncoding,
+    /// The document declares UTF-16 and is UTF-8, or the other way round.
+    EncodingMismatch,
+    /// A character that no document may have, such as most control characters.
+    InvalidCharacter,
+    /// The XML declaration, `<?xml … ?>`, is not as it has to be.
+    InvalidDeclaration,
+    /// An XML declaration that is not at the very start, or an instruction whose target is `xml` in other letters.
+    MisplacedDeclaration,
+    /// There is no element.
+    NoRoot,
+    /// Text, a reference or a second element outside of the root element.
+    OutsideRoot,
+    /// The document ends within a tag, a comment or the like.
+    UnexpectedEnd,
+    /// The document ends before an element does. The place is that of its start tag.
+    UnclosedElement,
+    /// A `<` that begins nothing. As text it is written `&lt;`.
+    InvalidMarkup,
+    /// A name is missing, or begins with a character that no name begins with, or has a colon where none may be.
+    InvalidName,
+    /// A tag is not as it has to be: an attribute without a value, quotes or white space before it.
+    InvalidTag,
+    /// An end tag that is not that of the innermost open element.
+    MismatchedTag,
+    /// Two attributes of one element have one name, or two prefixes that stand for the same namespace, and one name.
+    RepeatedAttribute,
+    /// A `<` in an attribute's value, or in an entity that the value refers to.
+    MarkupInValue,
+    /// `--` within a comment.
+    InvalidComment,
+    /// A processing instruction without white space after its target.
+    InvalidInstruction,
+    /// `]]>` in text. It is written `]]&gt;`.
+    CdataEndInText,
+    /// An `&` that begins no reference, or a reference to a character that no document may have. As text it is written `&amp;`.
+    InvalidReference,
+    /// A reference to an entity that the document does not declare. It may be declared in another file, which is not read.
+    UnknownEntity,
+    /// A reference to an entity whose text is in another file, which is not read.
+    ExternalEntity,
+    /// A reference to an entity that is not XML (`NDATA`).
+    UnparsedEntity,
+    /// An entity that refers to itself, also by way of others.
+    RecursiveEntity,
+    /// An element, a comment or the like begins in an entity and does not end in it, or the other way round.
+    EntityNotWhole,
+    /// Something in the document type declaration is not as it has to be.
+    InvalidDoctype,
+    /// A reference to a parameter entity within a declaration. In a document itself they may stand only between declarations.
+    ParameterReference,
+    /// There is a document type declaration, and `Options::allow_doctype` says that there may be none.
+    DoctypeNotAllowed,
+    /// A prefix that no declaration around it binds.
+    UnboundPrefix,
+    /// A namespace declaration that may not be: an empty name for a prefix, or `xml` or `xmlns` or their namespaces bound otherwise.
+    InvalidNamespace,
+    /// The document is longer than `MAX_LENGTH`.
+    TooLong,
+    /// Elements are nested deeper than `Options::max_depth`.
+    TooDeep,
+    /// Entities and defaults of attributes make more than `Options::max_expanded`.
+    TooMuchExpansion,
+}
+
+/// Why a document is refused, and where. It never holds any of the document, which may be secret or break a log line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct XmlError {
+    kind: XmlErrorKind,
+    offset: usize,
+    line: usize,
+    column: usize,
+}
+
+impl XmlError {
+    pub(crate) fn new(kind: XmlErrorKind, offset: usize, place: (usize, usize)) -> XmlError {
+        XmlError { kind, offset, line: place.0, column: place.1 }
+    }
+
+    pub fn kind(self) -> XmlErrorKind {
+        self.kind
+    }
+
+    /// The byte where it is, from 0, in what was given: for `parse` in its bytes, whichever encoding they have, with a byte order
+    /// mark counted. What is wrong within an entity is at the reference to it.
+    pub fn offset(self) -> usize {
+        self.offset
+    }
+
+    /// The line where it is, from 1.
+    pub fn line(self) -> usize {
+        self.line
+    }
+
+    /// The character of the line where it is, from 1. A byte order mark is not counted.
+    pub fn column(self) -> usize {
+        self.column
+    }
+}
+
+impl Display for XmlError {
+    #[partial]
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        write!(f, "line {}, column {}: {}", self.line, self.column, text_of(self.kind))
+    }
+}
+
+fn text_of(kind: XmlErrorKind) -> &'static str {
+    match kind {
+        XmlErrorKind::InvalidEncoding => "the bytes are not text in UTF-8 or UTF-16",
+        XmlErrorKind::UnsupportedEncoding => "an encoding other than UTF-8 and UTF-16",
+        XmlErrorKind::EncodingMismatch => "the declared encoding is not the one that the document has",
+        XmlErrorKind::InvalidCharacter => "a character that no XML document may have",
+        XmlErrorKind::InvalidDeclaration => "the XML declaration is not well formed",
+        XmlErrorKind::MisplacedDeclaration => "an XML declaration may stand only at the very start",
+        XmlErrorKind::NoRoot => "there is no element",
+        XmlErrorKind::OutsideRoot => "text or an element outside of the root element",
+        XmlErrorKind::UnexpectedEnd => "the document ends in the middle of markup",
+        XmlErrorKind::UnclosedElement => "an element without an end tag",
+        XmlErrorKind::InvalidMarkup => "a < that begins no markup",
+        XmlErrorKind::InvalidName => "a name is missing or not allowed",
+        XmlErrorKind::InvalidTag => "a tag is not well formed",
+        XmlErrorKind::MismatchedTag => "the end tag does not match the start tag",
+        XmlErrorKind::RepeatedAttribute => "an attribute is there twice",
+        XmlErrorKind::MarkupInValue => "a < in an attribute's value",
+        XmlErrorKind::InvalidComment => "-- within a comment",
+        XmlErrorKind::InvalidInstruction => "a processing instruction is not well formed",
+        XmlErrorKind::CdataEndInText => "]]> in text",
+        XmlErrorKind::InvalidReference => "an & that begins no reference to an entity or a possible character",
+        XmlErrorKind::UnknownEntity => "a reference to an entity that the document does not declare",
+        XmlErrorKind::ExternalEntity => "a reference to an entity in another file, which is not read",
+        XmlErrorKind::UnparsedEntity => "a reference to an entity that is not XML",
+        XmlErrorKind::RecursiveEntity => "an entity refers to itself",
+        XmlErrorKind::EntityNotWhole => "markup begins in an entity and ends outside of it, or the other way round",
+        XmlErrorKind::InvalidDoctype => "the document type declaration is not well formed",
+        XmlErrorKind::ParameterReference => "a reference to a parameter entity within a declaration",
+        XmlErrorKind::DoctypeNotAllowed => "a document type declaration, which is not allowed here",
+        XmlErrorKind::UnboundPrefix => "a prefix that is not declared",
+        XmlErrorKind::InvalidNamespace => "a namespace declaration that is not allowed",
+        XmlErrorKind::TooLong => "the document is too long",
+        XmlErrorKind::TooDeep => "elements are nested too deep",
+        XmlErrorKind::TooMuchExpansion => "entities or defaults of attributes make too much",
+    }
+}
+
+impl Error for XmlError {}

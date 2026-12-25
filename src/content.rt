@@ -1,0 +1,498 @@
+// Copyright 2026 The vertebra contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The root element and all that is in it (§3, §4.4), with its namespaces.
+
+use crate::doctype::{Declared, whole};
+use crate::document::{Binding, Buffer, EMPTY, Field, NONE, Record, Shape, Span, XML, XMLNS};
+use crate::error::XmlErrorKind;
+use crate::scan::{Cursor, Fault, Reference, slice, starts_at};
+use crate::store::{Store, Texts, at, push_lines, put, short, split};
+use std::string::String;
+use std::vec::Vec;
+
+/// An element whose end tag has not come.
+#[derive(Clone, Copy)]
+struct Open<'a> {
+    node: u32,
+    /// Its name as written.
+    name: &'a str,
+    /// Where it begins in the document.
+    start: usize,
+    /// Its own namespace declarations, from the one to before the other, and the innermost before them.
+    bindings: (usize, usize),
+    scope: u32,
+}
+
+/// A text that is being read: the document, or that of an entity.
+#[derive(Clone, Copy)]
+struct Frame<'a> {
+    cursor: Cursor<'a>,
+    buffer: Buffer,
+    /// Where the text begins in its buffer.
+    base: usize,
+    entity: u32,
+    /// How many elements were open at its start.
+    depth: usize,
+}
+
+/// An attribute of the tag that is being read.
+#[derive(Clone, Copy)]
+struct Written<'a> {
+    name: &'a str,
+    value: Span,
+    start: usize,
+    end: usize,
+    /// For a default that is a namespace declaration, the symbol of its value, else NONE.
+    namespace: u32,
+    is_default: bool,
+}
+
+#[derive(Drop)]
+struct Reader<'a, 's> {
+    texts: Texts<'a>,
+    declared: &'a Declared,
+    store: &'s mut Store,
+    max_depth: usize,
+    open: Vec<Open<'a>>,
+    /// For the symbol of a prefix, the declaration that binds it here, or NONE.
+    bound: Vec<u32>,
+    /// The innermost declaration that holds here.
+    scope: u32,
+    /// For the symbol of a name, the number of the last tag that has an attribute of it.
+    tags: Vec<u32>,
+    tag: u32,
+    /// Where the reference stands in the document that led to the entity being read.
+    reference: (usize, usize),
+}
+
+/// Reads the root element, at whose `<` the cursor is, up to the end of its end tag.
+pub(crate) fn read<'a>(
+    cursor: &mut Cursor<'a>,
+    declared: &'a Declared,
+    store: &mut Store,
+    max_depth: usize,
+) -> Result<(), Fault> {
+    let texts = Texts { source: cursor.text, entities: declared.entities.text.as_str() };
+    let rounds = cursor.text.len().saturating_add(store.left()).saturating_add(1);
+    let mut reader = Reader {
+        texts,
+        declared,
+        store,
+        max_depth,
+        open: Vec::new(),
+        bound: Vec::new(),
+        scope: NONE,
+        tags: Vec::new(),
+        tag: 0,
+        reference: (0, 0),
+    };
+    let mut outer: Vec<Frame<'a>> = Vec::new();
+    let mut frame = Frame { cursor: *cursor, buffer: Buffer::Source, base: 0, entity: NONE, depth: 0 };
+    let mut has_begun = false;
+    // Each round takes a byte or more of a text, or ends one that cost more than that.
+    for _ in 0..rounds {
+        if has_begun && reader.open.len() == 0 {
+            *cursor = frame.cursor;
+            return Ok(());
+        }
+        has_begun = true;
+        let is_within = outer.len() > 0;
+        if frame.cursor.is_at_end() {
+            let Some(before) = outer.pop() else {
+                let start = reader.open.last().map_or(0, |open| open.start);
+                return Err(Fault { kind: XmlErrorKind::UnclosedElement, at: start });
+            };
+            if reader.open.len() != frame.depth {
+                return Err(Fault { kind: XmlErrorKind::EntityNotWhole, at: reader.reference.0 });
+            }
+            reader.store.leave(frame.entity);
+            frame = before;
+            continue;
+        }
+        match reader.piece(&mut frame, is_within) {
+            Ok(None) => {}
+            Ok(Some(inner)) => {
+                outer.push(frame);
+                frame = inner;
+            }
+            Err(fault) if is_within => return Err(Fault { kind: whole(fault.kind), at: reader.reference.0 }),
+            Err(fault) => return Err(fault),
+        }
+    }
+    Err(Fault { kind: XmlErrorKind::TooMuchExpansion, at: reader.reference.0 })
+}
+
+impl<'a, 's> Reader<'a, 's> {
+    fn parent(&self) -> u32 {
+        match self.open.last() {
+            Some(open) => open.node,
+            None => NONE,
+        }
+    }
+
+    /// Where a node stands in the document that goes from `start` to where the frame is.
+    fn range(&self, frame: &Frame<'a>, start: usize) -> (usize, usize) {
+        if frame.buffer == Buffer::Source { (start, frame.cursor.at) } else { self.reference }
+    }
+
+    /// Reads one tag, text, reference or the like. For a reference to an entity it gives the entity's text.
+    fn piece(&mut self, frame: &mut Frame<'a>, is_within: bool) -> Result<Option<Frame<'a>>, Fault> {
+        let start = frame.cursor.at;
+        let byte = frame.cursor.peek();
+        if byte == b'&' {
+            return self.reference(frame, is_within);
+        }
+        if byte != b'<' {
+            self.text(frame)?;
+            return Ok(None);
+        }
+        if frame.cursor.eat("</") {
+            self.end_tag(frame, start)?;
+        } else if frame.cursor.eat("<!--") {
+            let low = frame.base.saturating_add(frame.cursor.at);
+            let text = frame.cursor.comment()?;
+            let span = self.store.kept(text, low, frame.buffer);
+            self.node(frame, Shape::Comment, start, EMPTY, span);
+        } else if frame.cursor.eat("<?") {
+            let (target, data) = frame.cursor.instruction()?;
+            // What follows the data is `?>`.
+            let low = frame.base.saturating_add(frame.cursor.at.saturating_sub(2).saturating_sub(data.len()));
+            let span = self.store.kept(data, low, frame.buffer);
+            let target = self.store.symbols.id(target);
+            self.node(frame, Shape::Instruction, start, target, span);
+        } else if frame.cursor.eat("<![CDATA[") {
+            let low = frame.cursor.at;
+            match frame.cursor.until("]]>") {
+                Some(text) => self.characters(frame, text, low, start),
+                None => return Err(Fault { kind: XmlErrorKind::UnexpectedEnd, at: frame.cursor.text.len() }),
+            }
+        } else {
+            self.start_tag(frame)?;
+        }
+        Ok(None)
+    }
+
+    fn node(&mut self, frame: &Frame<'a>, shape: Shape, start: usize, name: u32, span: Span) {
+        let parent = self.parent();
+        self.store.end_text(parent);
+        let range = self.range(frame, start);
+        self.store.push_node(shape, parent, range, name, span);
+    }
+
+    /// Adds the characters `text`, which stand at `low` in the frame, to the text there.
+    fn characters(&mut self, frame: &Frame<'a>, text: &str, low: usize, start: usize) {
+        let range = self.range(frame, start);
+        if frame.buffer == Buffer::Source && crate::scan::has_byte(text, b'\r') {
+            let mut lines = String::new();
+            push_lines(&mut lines, text);
+            self.store.push_text(self.texts, lines.as_str(), None, range);
+            return;
+        }
+        let low = frame.base.saturating_add(low);
+        let span = Span { low: short(low), high: short(low.saturating_add(text.len())), buffer: frame.buffer };
+        self.store.push_text(self.texts, text, Some(span), range);
+    }
+
+    /// Text up to the next markup or reference (§2.4).
+    fn text(&mut self, frame: &mut Frame<'a>) -> Result<(), Fault> {
+        let start = frame.cursor.at;
+        let text = frame.cursor.text;
+        let mut end = start;
+        for &byte in text.as_bytes().get(start..).unwrap_or(&[]) {
+            if byte == b'<' || byte == b'&' {
+                break;
+            }
+            if byte == b']' && starts_at(text, end, "]]>") {
+                return Err(Fault { kind: XmlErrorKind::CdataEndInText, at: end });
+            }
+            end = end.saturating_add(1);
+        }
+        frame.cursor.at = end;
+        self.characters(frame, slice(text, start, end), start, start);
+        Ok(())
+    }
+
+    fn reference(&mut self, frame: &mut Frame<'a>, is_within: bool) -> Result<Option<Frame<'a>>, Fault> {
+        let start = frame.cursor.at;
+        match frame.cursor.reference()? {
+            Reference::Character(c) => {
+                let mut text = String::new();
+                text.push(c);
+                let range = self.range(frame, start);
+                self.store.push_text(self.texts, text.as_str(), None, range);
+                Ok(None)
+            }
+            Reference::Entity(name) => {
+                let (entity, base, text) = match self.declared.entities.text_of(&self.store.symbols, name) {
+                    Ok(found) => found,
+                    Err(kind) => return Err(Fault { kind, at: start }),
+                };
+                if let Err(kind) = self.store.enter(entity, text.len()) {
+                    return Err(Fault { kind, at: start });
+                }
+                if !is_within {
+                    self.reference = (start, frame.cursor.at);
+                }
+                Ok(Some(Frame { cursor: Cursor::new(text), buffer: Buffer::Entities, base, entity, depth: self.open.len() }))
+            }
+        }
+    }
+
+    /// The rest of an end tag that begins at `start` (§3.1).
+    fn end_tag(&mut self, frame: &mut Frame<'a>, start: usize) -> Result<(), Fault> {
+        let name = frame.cursor.name()?;
+        frame.cursor.space();
+        frame.cursor.expect(">", XmlErrorKind::InvalidTag)?;
+        if self.open.len() <= frame.depth && frame.buffer != Buffer::Source {
+            return Err(Fault { kind: XmlErrorKind::EntityNotWhole, at: start });
+        }
+        self.store.end_text(self.parent());
+        let Some(open) = self.open.pop() else { return Err(Fault { kind: XmlErrorKind::MismatchedTag, at: start }) };
+        if open.name != name {
+            return Err(Fault { kind: XmlErrorKind::MismatchedTag, at: start });
+        }
+        let after = short(self.store.nodes.len());
+        let end = self.range(frame, start).1;
+        if let Some(node) = self.store.nodes.get_mut(open.node as usize) {
+            node.after = after;
+            node.end = short(end);
+        }
+        self.unbind(open.bindings, open.scope);
+        Ok(())
+    }
+
+    /// Ends the namespace declarations of an element.
+    fn unbind(&mut self, bindings: (usize, usize), scope: u32) {
+        for index in bindings.0..bindings.1 {
+            if let Some(&binding) = self.store.bindings.get(index) {
+                // One element has no prefix twice.
+                put(&mut self.bound, binding.prefix, binding.hidden);
+            }
+        }
+        self.scope = scope;
+    }
+
+    /// A start tag, or that of an empty element (§3.1).
+    fn start_tag(&mut self, frame: &mut Frame<'a>) -> Result<(), Fault> {
+        let start = frame.cursor.at;
+        frame.cursor.at = start.saturating_add(1);
+        let name_at = frame.cursor.at;
+        let name = match frame.cursor.name() {
+            Ok(name) => name,
+            Err(fault) if fault.kind == XmlErrorKind::UnexpectedEnd => return Err(fault),
+            Err(_) => return Err(Fault { kind: XmlErrorKind::InvalidMarkup, at: start }),
+        };
+        if self.open.len() >= self.max_depth {
+            return Err(Fault { kind: XmlErrorKind::TooDeep, at: start });
+        }
+        self.store.end_text(self.parent());
+        let element = self.store.symbols.id(name);
+        self.tag = self.tag.saturating_add(1);
+        let (mut written, is_empty) = self.attributes(frame, element)?;
+        self.add_defaults(element, start, &mut written)?;
+        let first = self.store.bindings.len();
+        let scope = self.scope;
+        for attribute in &written {
+            self.bind(attribute)?;
+        }
+        let bindings = (first, self.store.bindings.len());
+        let range = self.range(frame, start);
+        let node = short(self.store.nodes.len());
+        let Some((prefix, local)) = split(name) else { return Err(Fault { kind: XmlErrorKind::InvalidName, at: name_at }) };
+        if prefix == "xmlns" {
+            return Err(Fault { kind: XmlErrorKind::InvalidNamespace, at: name_at });
+        }
+        let prefix = self.store.symbols.id(prefix);
+        let namespace = self.namespace_of(prefix, name_at)?;
+        let low = self.store.fields.len();
+        self.push_fields(&written, frame, start)?;
+        let record = Record {
+            shape: Shape::Element,
+            parent: self.parent(),
+            after: node.saturating_add(1),
+            start: short(range.0),
+            end: short(range.1),
+            name: self.store.symbols.id(local),
+            prefix,
+            namespace,
+            text: Span { low: short(low), high: short(self.store.fields.len()), buffer: Buffer::Source },
+            scope: self.scope,
+        };
+        self.store.nodes.push(record);
+        if is_empty {
+            self.unbind(bindings, scope);
+        } else {
+            self.open.push(Open { node, name, start: range.0, bindings, scope });
+        }
+        Ok(())
+    }
+
+    /// The attributes that a tag has itself, up to its end, and whether that is `/>`.
+    fn attributes(&mut self, frame: &mut Frame<'a>, element: u32) -> Result<(Vec<Written<'a>>, bool), Fault> {
+        let mut written: Vec<Written<'a>> = Vec::new();
+        // Each round takes an attribute.
+        for _ in frame.cursor.at..frame.cursor.text.len() {
+            let has_space = frame.cursor.space();
+            if frame.cursor.eat(">") {
+                return Ok((written, false));
+            }
+            if frame.cursor.eat("/>") {
+                return Ok((written, true));
+            }
+            if !has_space {
+                break;
+            }
+            let start = frame.cursor.at;
+            let name = match frame.cursor.name() {
+                Ok(name) => name,
+                Err(fault) if fault.kind == XmlErrorKind::UnexpectedEnd => return Err(fault),
+                Err(_) => break,
+            };
+            frame.cursor.space();
+            frame.cursor.expect("=", XmlErrorKind::InvalidTag)?;
+            frame.cursor.space();
+            let low = frame.cursor.at.saturating_add(1);
+            let quoted = frame.cursor.quoted(XmlErrorKind::InvalidTag)?;
+            let symbol = self.store.symbols.id(name);
+            if at(&self.tags, symbol) == self.tag {
+                return Err(Fault { kind: XmlErrorKind::RepeatedAttribute, at: start });
+            }
+            put(&mut self.tags, symbol, self.tag);
+            let is_tokenized = self.declared.is_tokenized(element, symbol);
+            let base = frame.base.saturating_add(low);
+            let value = match self.store.value(&self.declared.entities, quoted, base, frame.buffer, is_tokenized) {
+                Ok(value) => value,
+                Err(fault) => return Err(Fault { kind: fault.kind, at: low.saturating_add(fault.at) }),
+            };
+            written.push(Written { name, value, start, end: frame.cursor.at, namespace: NONE, is_default: false });
+        }
+        Err(frame.cursor.fault(XmlErrorKind::InvalidTag))
+    }
+
+    /// Adds the attributes that the document type gives the element and its tag does not have (§3.3.2).
+    fn add_defaults(&mut self, element: u32, start: usize, written: &mut Vec<Written<'a>>) -> Result<(), Fault> {
+        let declared: &'a Declared = self.declared;
+        for default in declared.defaults(element) {
+            // Each one that is looked at counts, so that many defaults and many elements have a bound together.
+            if let Err(kind) = self.store.spend(0) {
+                return Err(Fault { kind, at: start });
+            }
+            let symbol = self.store.symbols.id(default.name.as_str());
+            if at(&self.tags, symbol) != self.tag {
+                written.push(Written {
+                    name: default.name.as_str(),
+                    value: default.value,
+                    start,
+                    end: start,
+                    namespace: default.namespace,
+                    is_default: true,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Makes the declaration count that `attribute` is, if it is one (Namespaces §3).
+    fn bind(&mut self, attribute: &Written<'a>) -> Result<(), Fault> {
+        let fault = Fault { kind: XmlErrorKind::InvalidNamespace, at: attribute.start };
+        let prefix = if attribute.name == "xmlns" {
+            ""
+        } else {
+            match split(attribute.name) {
+                Some(("xmlns", prefix)) => prefix,
+                _ => return Ok(()),
+            }
+        };
+        let namespace = if attribute.namespace != NONE {
+            attribute.namespace
+        } else {
+            self.store.symbols.id(self.texts.part(self.store.made.as_str(), attribute.value))
+        };
+        if prefix == "xmlns" || namespace == XMLNS || (prefix == "xml") != (namespace == XML) {
+            return Err(fault);
+        }
+        if prefix.len() > 0 && namespace == EMPTY {
+            return Err(fault);
+        }
+        let prefix = self.store.symbols.id(prefix);
+        let hidden = at(&self.bound, prefix);
+        let index = short(self.store.bindings.len());
+        self.store.bindings.push(Binding { prefix, namespace, outer: self.scope, hidden });
+        put(&mut self.bound, prefix, index);
+        self.scope = index;
+        Ok(())
+    }
+
+    /// The namespace that the symbol of a prefix stands for here.
+    fn namespace_of(&mut self, prefix: u32, name_at: usize) -> Result<u32, Fault> {
+        if let Some(binding) = self.store.bindings.get(at(&self.bound, prefix) as usize) {
+            return Ok(binding.namespace);
+        }
+        if prefix == EMPTY {
+            return Ok(EMPTY);
+        }
+        if prefix == self.store.symbols.id("xml") {
+            return Ok(XML);
+        }
+        Err(Fault { kind: XmlErrorKind::UnboundPrefix, at: name_at })
+    }
+
+    /// Adds the attributes with their namespaces. No two may have one namespace and one name (Namespaces §6.3).
+    fn push_fields(&mut self, written: &Vec<Written<'a>>, frame: &Frame<'a>, tag_start: usize) -> Result<(), Fault> {
+        let mut prefixed: Vec<(u32, u32, usize)> = Vec::new();
+        for attribute in written {
+            let Some((prefix, local)) = split(attribute.name) else {
+                return Err(Fault { kind: XmlErrorKind::InvalidName, at: attribute.start });
+            };
+            let name = self.store.symbols.id(local);
+            let namespace = if attribute.name == "xmlns" || prefix == "xmlns" {
+                XMLNS
+            } else if prefix.len() == 0 {
+                EMPTY
+            } else {
+                let prefix = self.store.symbols.id(prefix);
+                self.namespace_of(prefix, attribute.start)?
+            };
+            if namespace != XMLNS && namespace != EMPTY {
+                prefixed.push((namespace, name, attribute.start));
+            }
+            let (start, end) = if frame.buffer != Buffer::Source {
+                self.reference
+            } else if attribute.is_default {
+                (tag_start, frame.cursor.at)
+            } else {
+                (attribute.start, attribute.end)
+            };
+            let prefix = self.store.symbols.id(prefix);
+            self.store.fields.push(Field {
+                name,
+                prefix,
+                namespace,
+                value: attribute.value,
+                start: short(start),
+                end: short(end),
+                is_default: attribute.is_default,
+            });
+        }
+        if prefixed.len() < 2 {
+            return Ok(());
+        }
+        prefixed.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+        let mut last = (NONE, NONE);
+        let mut second: Option<usize> = None;
+        for &(namespace, name, start) in &prefixed {
+            if last.0 == namespace && last.1 == name {
+                second = Some(match second {
+                    Some(earlier) if earlier < start => earlier,
+                    _ => start,
+                });
+            }
+            last = (namespace, name);
+        }
+        match second {
+            Some(start) => Err(Fault { kind: XmlErrorKind::RepeatedAttribute, at: start }),
+            None => Ok(()),
+        }
+    }
+}

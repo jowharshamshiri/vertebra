@@ -1,0 +1,22 @@
+// Copyright 2026 The vertebra contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Reads XML 1.0 documents with namespaces into a small read-only tree.
+
+#![targets("x86_64-linux")]
+#![total]
+
+mod chars;
+mod content;
+mod doctype;
+mod document;
+mod error;
+mod parse;
+mod scan;
+mod store;
+#[cfg(test)]
+mod tests;
+
+pub use document::{Attribute, Attributes, Children, Descendants, Doctype, Document, Element, Kind, Node, Nodes};
+pub use error::{XmlError, XmlErrorKind};
+pub use parse::{MAX_DEPTH, MAX_EXPANDED, MAX_LENGTH, Options, parse, parse_str};

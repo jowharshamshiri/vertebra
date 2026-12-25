@@ -1,0 +1,618 @@
+// Copyright 2026 The vertebra contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The document type declaration (§2.8, §3.2, §3.3, §4.2, §4.7): its whole internal subset is read by its grammar. Of what it declares,
+//! entities and the attributes' types and defaults take effect.
+
+use crate::chars::{is_public_char, is_space};
+use crate::document::{Buffer, DoctypeText, NONE, Span};
+use crate::error::XmlErrorKind;
+use crate::scan::{Cursor, Fault, Reference, has_byte, slice, starts_at};
+use crate::store::{Entities, EntityKind, Store, at, push_lines, push_words, put, short, split};
+use std::collections::BTreeMap;
+use std::string::String;
+use std::vec::Vec;
+
+/// An attribute that an element gets if its tag has none of that name.
+#[derive(Drop)]
+pub(crate) struct Default {
+    pub(crate) name: String,
+    pub(crate) value: Span,
+    /// The value's symbol, if the attribute is a namespace declaration, else NONE.
+    pub(crate) namespace: u32,
+}
+
+/// What a document type declares.
+#[derive(Drop)]
+pub(crate) struct Declared {
+    pub(crate) doctype: Option<DoctypeText>,
+    pub(crate) entities: Entities,
+    /// By the symbols of an element's and an attribute's name: whether the attribute's type is another than CDATA.
+    types: BTreeMap<(u32, u32), bool>,
+    defaults: Vec<Vec<Default>>,
+    /// The index in `defaults` for an element's symbol, or NONE.
+    defaults_of: Vec<u32>,
+}
+
+impl Declared {
+    pub(crate) fn new() -> Declared {
+        Declared {
+            doctype: None,
+            entities: Entities::new(),
+            types: BTreeMap::new(),
+            defaults: Vec::new(),
+            defaults_of: Vec::new(),
+        }
+    }
+
+    pub(crate) fn is_tokenized(&self, element: u32, attribute: u32) -> bool {
+        match self.types.get(&(element, attribute)) {
+            Some(&is_tokenized) => is_tokenized,
+            None => false,
+        }
+    }
+
+    pub(crate) fn defaults(&self, element: u32) -> &[Default] {
+        match self.defaults.get(at(&self.defaults_of, element) as usize) {
+            Some(list) => list.as_slice(),
+            None => &[],
+        }
+    }
+}
+
+#[derive(Drop)]
+enum Parameter {
+    Internal(String),
+    External,
+}
+
+/// The text of a parameter entity that is being read, and how far.
+#[derive(Drop)]
+struct Inner {
+    text: String,
+    at: usize,
+    parameter: u32,
+}
+
+/// What came next between declarations.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Found {
+    Something,
+    /// A reference to the parameter entity of this symbol.
+    Parameter(u32),
+    End,
+}
+
+#[derive(Drop)]
+struct Subset {
+    declared: Declared,
+    parameters: Vec<Parameter>,
+    parameter_of: Vec<u32>,
+    /// For each parameter entity, 0 while it is being read, else NONE.
+    being_read: Vec<u32>,
+    is_standalone: bool,
+    /// There was a reference to a parameter entity that is not known or not read, so what is declared after it does not count (§5.1).
+    is_cut: bool,
+}
+
+const WRONG: XmlErrorKind = XmlErrorKind::InvalidDoctype;
+
+/// Reads a document type declaration, after its `<!DOCTYPE`.
+pub(crate) fn read(cursor: &mut Cursor<'_>, store: &mut Store, is_standalone: bool) -> Result<Declared, Fault> {
+    cursor.expect_space(WRONG)?;
+    let name = qualified(cursor)?;
+    let mut doctype = DoctypeText { name: String::from(name), public_id: None, system_id: None };
+    if cursor.space() && (cursor.starts("SYSTEM") || cursor.starts("PUBLIC")) {
+        let (public_id, system_id) = external_id(cursor, true)?;
+        doctype.public_id = public_id;
+        doctype.system_id = system_id;
+        cursor.space();
+    }
+    let mut subset = Subset {
+        declared: Declared::new(),
+        parameters: Vec::new(),
+        parameter_of: Vec::new(),
+        being_read: Vec::new(),
+        is_standalone,
+        is_cut: false,
+    };
+    if cursor.eat("[") {
+        subset.read(cursor, store)?;
+        cursor.expect("]", WRONG)?;
+        cursor.space();
+    }
+    cursor.expect(">", WRONG)?;
+    subset.declared.doctype = Some(doctype);
+    Ok(subset.declared)
+}
+
+impl Subset {
+    /// Reads up to the `]` that ends the subset.
+    fn read(&mut self, cursor: &mut Cursor<'_>, store: &mut Store) -> Result<(), Fault> {
+        let mut inner: Vec<Inner> = Vec::new();
+        let mut reference = cursor.at;
+        // Each round takes a byte or more of a text, or ends one that cost more than that.
+        for _ in 0..cursor.text.len().saturating_add(store.left()).saturating_add(1) {
+            let found = match inner.pop() {
+                None => {
+                    cursor.space();
+                    reference = cursor.at;
+                    if cursor.starts("]") {
+                        return Ok(());
+                    }
+                    self.next(cursor, store, true)?
+                }
+                Some(mut text) => {
+                    let mut within = Cursor { text: text.text.as_str(), at: text.at };
+                    within.space();
+                    let found = if within.is_at_end() { Ok(Found::End) } else { self.next(&mut within, store, false) };
+                    let at = within.at;
+                    match found {
+                        Err(fault) => return Err(Fault { kind: whole(fault.kind), at: reference }),
+                        Ok(Found::End) => {
+                            put(&mut self.being_read, text.parameter, NONE);
+                            Found::Something
+                        }
+                        Ok(found) => {
+                            text.at = at;
+                            inner.push(text);
+                            found
+                        }
+                    }
+                }
+            };
+            if let Found::Parameter(symbol) = found {
+                match self.refer(symbol, store) {
+                    Err(kind) => return Err(Fault { kind, at: reference }),
+                    Ok(Some(text)) => inner.push(text),
+                    Ok(None) => {}
+                }
+            }
+        }
+        Err(Fault { kind: XmlErrorKind::TooMuchExpansion, at: reference })
+    }
+
+    /// The text of a parameter entity, unless it is in another file.
+    fn refer(&mut self, symbol: u32, store: &mut Store) -> Result<Option<Inner>, XmlErrorKind> {
+        let index = at(&self.parameter_of, symbol);
+        match self.parameters.get(index as usize) {
+            // One that is not declared is an error only where the document says that it needs no other file (§4.1).
+            None if self.is_standalone => Err(XmlErrorKind::UnknownEntity),
+            None | Some(Parameter::External) => {
+                self.is_cut = !self.is_standalone;
+                Ok(None)
+            }
+            Some(Parameter::Internal(text)) => {
+                if at(&self.being_read, index) != NONE {
+                    return Err(XmlErrorKind::RecursiveEntity);
+                }
+                store.spend(text.len())?;
+                put(&mut self.being_read, index, 0);
+                Ok(Some(Inner { text: text.clone(), at: 0, parameter: index }))
+            }
+        }
+    }
+
+    /// Reads one declaration, comment, instruction or reference.
+    fn next(&mut self, cursor: &mut Cursor<'_>, store: &mut Store, is_source: bool) -> Result<Found, Fault> {
+        let before = *cursor;
+        if cursor.eat("%") {
+            let name = cursor.plain_name()?;
+            cursor.expect(";", WRONG)?;
+            return Ok(Found::Parameter(store.symbols.id(name)));
+        }
+        if cursor.eat("<!--") {
+            cursor.comment()?;
+            return Ok(Found::Something);
+        }
+        if cursor.eat("<?") {
+            cursor.instruction()?;
+            return Ok(Found::Something);
+        }
+        let read = if cursor.eat("<!ENTITY") {
+            self.entity(cursor, store, is_source)
+        } else if cursor.eat("<!ATTLIST") {
+            self.attributes(cursor, store, is_source)
+        } else if cursor.eat("<!ELEMENT") {
+            element(cursor)
+        } else if cursor.eat("<!NOTATION") {
+            notation(cursor)
+        } else {
+            Err(before.fault(WRONG))
+        };
+        match read {
+            Ok(()) => Ok(Found::Something),
+            // In the place of anything else within a declaration, `%` can only be meant to refer to a parameter entity.
+            Err(fault) if fault.at != before.at && starts_at(cursor.text, fault.at, "%") => {
+                Err(Fault { kind: XmlErrorKind::ParameterReference, at: fault.at })
+            }
+            Err(fault) => Err(fault),
+        }
+    }
+
+    /// The rest of `<!ENTITY` (§4.2).
+    fn entity(&mut self, cursor: &mut Cursor<'_>, store: &mut Store, is_source: bool) -> Result<(), Fault> {
+        cursor.expect_space(WRONG)?;
+        let is_parameter = cursor.eat("%");
+        if is_parameter {
+            cursor.expect_space(WRONG)?;
+        }
+        let name_at = cursor.at;
+        let name = cursor.plain_name()?;
+        cursor.expect_space(WRONG)?;
+        let mut text: Option<String> = None;
+        let mut is_unparsed = false;
+        if cursor.starts("SYSTEM") || cursor.starts("PUBLIC") {
+            external_id(cursor, true)?;
+            let has_space = cursor.space();
+            if !is_parameter && has_space && cursor.eat("NDATA") {
+                cursor.expect_space(WRONG)?;
+                cursor.plain_name()?;
+                is_unparsed = true;
+            }
+        } else {
+            let low = cursor.at.saturating_add(1);
+            let quoted = cursor.quoted(WRONG)?;
+            match entity_value(quoted, is_source) {
+                Ok(value) => text = Some(value),
+                Err(fault) => return Err(Fault { kind: fault.kind, at: low.saturating_add(fault.at) }),
+            }
+        }
+        cursor.space();
+        cursor.expect(">", WRONG)?;
+        if !is_parameter && !may_be_declared(name, &text) {
+            return Err(Fault { kind: WRONG, at: name_at });
+        }
+        if self.is_cut {
+            return Ok(());
+        }
+        let symbol = store.symbols.id(name);
+        if is_parameter {
+            if at(&self.parameter_of, symbol) == NONE {
+                put(&mut self.parameter_of, symbol, short(self.parameters.len()));
+                self.parameters.push(match text {
+                    Some(text) => Parameter::Internal(text),
+                    None => Parameter::External,
+                });
+            }
+            return Ok(());
+        }
+        let entities = &mut self.declared.entities;
+        let kind = match text {
+            Some(text) => {
+                let low = entities.text.len();
+                entities.text.push_str(text.as_str());
+                EntityKind::Internal(low, entities.text.len())
+            }
+            None => if is_unparsed { EntityKind::Unparsed } else { EntityKind::External },
+        };
+        entities.declare(symbol, kind);
+        Ok(())
+    }
+
+    /// The rest of `<!ATTLIST` (§3.3).
+    fn attributes(&mut self, cursor: &mut Cursor<'_>, store: &mut Store, is_source: bool) -> Result<(), Fault> {
+        cursor.expect_space(WRONG)?;
+        let element = store.symbols.id(qualified(cursor)?);
+        // Each round takes an attribute.
+        for _ in cursor.at..cursor.text.len() {
+            let has_space = cursor.space();
+            if cursor.eat(">") {
+                return Ok(());
+            }
+            if !has_space {
+                break;
+            }
+            let name = qualified(cursor)?;
+            cursor.expect_space(WRONG)?;
+            let is_tokenized = attribute_type(cursor)?;
+            cursor.expect_space(WRONG)?;
+            let attribute = store.symbols.id(name);
+            let is_new = !self.is_cut && !self.declared.types.contains_key(&(element, attribute));
+            if is_new {
+                self.declared.types.insert((element, attribute), is_tokenized);
+            }
+            if cursor.eat("#REQUIRED") || cursor.eat("#IMPLIED") {
+                continue;
+            }
+            if cursor.eat("#FIXED") {
+                cursor.expect_space(WRONG)?;
+            }
+            let low = cursor.at.saturating_add(1);
+            let quoted = cursor.quoted(WRONG)?;
+            if self.is_cut {
+                if let Err(fault) = check_value(quoted) {
+                    return Err(Fault { kind: fault.kind, at: low.saturating_add(fault.at) });
+                }
+                continue;
+            }
+            let mut value = String::new();
+            // The text of a parameter entity is not kept, so a value that stands there as it is has to be copied.
+            let buffer = if is_source { Buffer::Source } else { Buffer::Entities };
+            let normal = store.value(&self.declared.entities, quoted, low, buffer, is_tokenized);
+            let span = match normal {
+                Ok(span) => span,
+                Err(fault) => return Err(Fault { kind: fault.kind, at: low.saturating_add(fault.at) }),
+            };
+            let span = if span.buffer == Buffer::Made {
+                value.push_str(slice(store.made.as_str(), span.low as usize, span.high as usize));
+                span
+            } else if is_source {
+                value.push_str(quoted);
+                span
+            } else {
+                value.push_str(quoted);
+                let from = store.made.len();
+                store.made.push_str(quoted);
+                Span { low: short(from), high: short(store.made.len()), buffer: Buffer::Made }
+            };
+            if is_new {
+                let is_binding = name == "xmlns" || name.starts_with("xmlns:");
+                let namespace = if is_binding { store.symbols.id(value.as_str()) } else { NONE };
+                self.add_default(element, Default { name: String::from(name), value: span, namespace });
+            }
+        }
+        Err(cursor.fault(WRONG))
+    }
+
+    fn add_default(&mut self, element: u32, default: Default) {
+        let declared = &mut self.declared;
+        if at(&declared.defaults_of, element) == NONE {
+            put(&mut declared.defaults_of, element, short(declared.defaults.len()));
+            declared.defaults.push(Vec::new());
+        }
+        if let Some(list) = declared.defaults.get_mut(at(&declared.defaults_of, element) as usize) {
+            list.push(default);
+        }
+    }
+}
+
+/// What is wrong at the end of the text of an entity: a declaration that does not end in it.
+pub(crate) fn whole(kind: XmlErrorKind) -> XmlErrorKind {
+    match kind {
+        XmlErrorKind::UnexpectedEnd => XmlErrorKind::EntityNotWhole,
+        kind => kind,
+    }
+}
+
+/// A name with one colon at most.
+fn qualified<'a>(cursor: &mut Cursor<'a>) -> Result<&'a str, Fault> {
+    let before = *cursor;
+    let name = cursor.name()?;
+    if split(name).is_none() { Err(before.fault(XmlErrorKind::InvalidName)) } else { Ok(name) }
+}
+
+/// The text that an entity stands for (§4.5): references to characters are replaced, those to entities stay.
+fn entity_value(quoted: &str, is_source: bool) -> Result<String, Fault> {
+    let mut out = String::new();
+    let mut cursor = Cursor::new(quoted);
+    // Where the text begins that is not copied yet.
+    let mut from: usize = 0;
+    for at in 0..quoted.len() {
+        if at < cursor.at {
+            continue;
+        }
+        cursor.at = at;
+        let byte = cursor.peek();
+        if byte == b'%' {
+            return Err(Fault { kind: XmlErrorKind::ParameterReference, at });
+        }
+        if byte != b'&' {
+            continue;
+        }
+        let is_character = cursor.starts("&#");
+        if let Reference::Character(c) = cursor.reference()? {
+            if is_character {
+                push_piece(&mut out, slice(quoted, from, at), is_source);
+                out.push(c);
+                from = cursor.at;
+            }
+        }
+    }
+    push_piece(&mut out, slice(quoted, from, quoted.len()), is_source);
+    Ok(out)
+}
+
+/// Adds part of an entity's text: line ends become line feeds in what the document itself has, not in what an entity gave.
+fn push_piece(out: &mut String, text: &str, is_source: bool) {
+    if is_source && has_byte(text, b'\r') {
+        push_lines(out, text);
+    } else {
+        out.push_str(text);
+    }
+}
+
+/// Whether the five entities that every document has are declared as what they are, if at all (§4.6).
+fn may_be_declared(name: &str, text: &Option<String>) -> bool {
+    let (c, plain) = match name {
+        "lt" => ('<', false),
+        "amp" => ('&', false),
+        "gt" => ('>', true),
+        "apos" => ('\'', true),
+        "quot" => ('"', true),
+        _ => return true,
+    };
+    let Some(text) = text else { return false };
+    if plain && text.chars().next() == Some(c) && text.len() == 1 {
+        return true;
+    }
+    let mut cursor = Cursor::new(text.as_str());
+    if !cursor.starts("&#") {
+        return false;
+    }
+    match cursor.reference() {
+        Ok(Reference::Character(meant)) => meant == c && cursor.is_at_end(),
+        _ => false,
+    }
+}
+
+/// Whether the references in a value are well formed and it has no `<`, where it is not known what they stand for.
+fn check_value(quoted: &str) -> Result<(), Fault> {
+    let mut cursor = Cursor::new(quoted);
+    for at in 0..quoted.len() {
+        if at < cursor.at {
+            continue;
+        }
+        cursor.at = at;
+        match cursor.peek() {
+            b'<' => return Err(Fault { kind: XmlErrorKind::MarkupInValue, at }),
+            b'&' => {
+                cursor.reference()?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// The public and the system identifier (§4.2.2). A notation may have the first alone.
+fn external_id(cursor: &mut Cursor<'_>, needs_system: bool) -> Result<(Option<String>, Option<String>), Fault> {
+    let mut public_id: Option<String> = None;
+    if cursor.eat("PUBLIC") {
+        cursor.expect_space(WRONG)?;
+        let low = cursor.at.saturating_add(1);
+        let quoted = cursor.quoted(WRONG)?;
+        let mut spaced = String::new();
+        let mut at = low;
+        for &byte in quoted.as_bytes() {
+            if !is_public_char(byte) {
+                return Err(Fault { kind: WRONG, at });
+            }
+            at = at.saturating_add(1);
+            spaced.push(if is_space(byte) { ' ' } else { byte as char });
+        }
+        let mut id = String::new();
+        push_words(&mut id, spaced.as_str());
+        public_id = Some(id);
+        let after = *cursor;
+        let has_space = cursor.space();
+        let is_next = cursor.peek() == b'"' || cursor.peek() == b'\'';
+        if !needs_system && !is_next {
+            *cursor = after;
+            return Ok((public_id, None));
+        }
+        if !has_space {
+            return Err(cursor.fault(WRONG));
+        }
+    } else {
+        cursor.expect("SYSTEM", WRONG)?;
+        cursor.expect_space(WRONG)?;
+    }
+    let system_id = String::from(cursor.quoted(WRONG)?);
+    Ok((public_id, Some(system_id)))
+}
+
+/// The rest of `<!NOTATION` (§4.7).
+fn notation(cursor: &mut Cursor<'_>) -> Result<(), Fault> {
+    cursor.expect_space(WRONG)?;
+    cursor.plain_name()?;
+    cursor.expect_space(WRONG)?;
+    external_id(cursor, false)?;
+    cursor.space();
+    cursor.expect(">", WRONG)
+}
+
+/// The rest of `<!ELEMENT` (§3.2).
+fn element(cursor: &mut Cursor<'_>) -> Result<(), Fault> {
+    cursor.expect_space(WRONG)?;
+    qualified(cursor)?;
+    cursor.expect_space(WRONG)?;
+    if !cursor.eat("EMPTY") && !cursor.eat("ANY") {
+        cursor.expect("(", WRONG)?;
+        cursor.space();
+        if cursor.eat("#PCDATA") { mixed(cursor)? } else { children(cursor)? }
+    }
+    cursor.space();
+    cursor.expect(">", WRONG)
+}
+
+/// The rest of `(#PCDATA` (§3.2.2).
+fn mixed(cursor: &mut Cursor<'_>) -> Result<(), Fault> {
+    let mut has_names = false;
+    for _ in cursor.at..cursor.text.len() {
+        cursor.space();
+        if cursor.eat(")") {
+            return if cursor.eat("*") || !has_names { Ok(()) } else { Err(cursor.fault(WRONG)) };
+        }
+        cursor.expect("|", WRONG)?;
+        cursor.space();
+        qualified(cursor)?;
+        has_names = true;
+    }
+    Err(cursor.fault(WRONG))
+}
+
+/// The rest of a content model, after its first `(` (§3.2.1).
+fn children(cursor: &mut Cursor<'_>) -> Result<(), Fault> {
+    // For each open group what separates its parts, or 0 before the first separator.
+    let mut groups: Vec<u8> = Vec::new();
+    let mut separator: u8 = 0;
+    let mut wants_part = true;
+    // Each round takes a byte or more.
+    for _ in cursor.at..cursor.text.len() {
+        cursor.space();
+        if wants_part {
+            if cursor.eat("(") {
+                groups.push(separator);
+                separator = 0;
+                continue;
+            }
+            qualified(cursor)?;
+            occurrence(cursor);
+            wants_part = false;
+        } else if cursor.eat(")") {
+            occurrence(cursor);
+            match groups.pop() {
+                Some(outer) => separator = outer,
+                None => return Ok(()),
+            }
+        } else {
+            let byte = cursor.peek();
+            if byte != b'|' && byte != b',' || separator != 0 && separator != byte {
+                return Err(cursor.fault(WRONG));
+            }
+            separator = byte;
+            cursor.at = cursor.at.saturating_add(1);
+            wants_part = true;
+        }
+    }
+    Err(cursor.fault(WRONG))
+}
+
+fn occurrence(cursor: &mut Cursor<'_>) {
+    if !cursor.eat("?") && !cursor.eat("*") {
+        cursor.eat("+");
+    }
+}
+
+/// An attribute's type (§3.3.1), and whether it is another than CDATA.
+fn attribute_type(cursor: &mut Cursor<'_>) -> Result<bool, Fault> {
+    if cursor.eat("CDATA") {
+        return Ok(false);
+    }
+    // One that begins another comes after it.
+    for name in ["IDREFS", "IDREF", "ID", "ENTITIES", "ENTITY", "NMTOKENS", "NMTOKEN"] {
+        if cursor.eat(name) {
+            return Ok(true);
+        }
+    }
+    let is_notation = cursor.eat("NOTATION");
+    if is_notation {
+        cursor.expect_space(WRONG)?;
+    }
+    cursor.expect("(", WRONG)?;
+    for _ in cursor.at..cursor.text.len() {
+        cursor.space();
+        if is_notation {
+            cursor.plain_name()?;
+        } else if cursor.token().len() == 0 {
+            return Err(cursor.fault(WRONG));
+        }
+        cursor.space();
+        if cursor.eat(")") {
+            return Ok(true);
+        }
+        cursor.expect("|", WRONG)?;
+    }
+    Err(cursor.fault(WRONG))
+}

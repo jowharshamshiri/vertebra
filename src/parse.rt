@@ -1,0 +1,356 @@
+// Copyright 2026 The vertebra contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! A whole document: its encoding, its declaration, and what comes before and after the root element.
+
+use crate::chars::is_char;
+use crate::content;
+use crate::doctype::{self, Declared};
+use crate::document::{Buffer, Document, EMPTY, NONE, Shape, line_starts, place_in};
+use crate::error::{XmlError, XmlErrorKind};
+use crate::scan::{Cursor, Fault, slice};
+use crate::store::{Store, short};
+use std::string::String;
+use std::vec::Vec;
+
+/// How deep elements may be nested, unless `Options::max_depth` says otherwise.
+pub const MAX_DEPTH: usize = 1000;
+
+/// How many bytes entities and defaults of attributes may make beside as many as the document has, unless `Options::max_expanded`
+/// says otherwise.
+pub const MAX_EXPANDED: usize = 1024 * 1024;
+
+/// How many bytes a document may have in UTF-8.
+pub const MAX_LENGTH: usize = 512 * 1024 * 1024;
+
+/// How much a document and what its entities make may have together, so that every place in it is a number of 32 bits.
+const MAX_TOGETHER: usize = 2 * MAX_LENGTH;
+
+/// Reads a document from its bytes: UTF-8, or UTF-16 with a byte order mark or a declaration that begins the text.
+pub fn parse(bytes: &[u8]) -> Result<Document, XmlError> {
+    Options::new().parse(bytes)
+}
+
+/// Reads a document from text that is decoded already. An encoding that it declares is not looked at.
+pub fn parse_str(text: &str) -> Result<Document, XmlError> {
+    Options::new().parse_str(text)
+}
+
+/// The limits of a reading.
+#[derive(Clone, Copy, Debug)]
+pub struct Options {
+    max_depth: usize,
+    max_expanded: usize,
+    allows_doctype: bool,
+}
+
+/// What the bytes were.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Form {
+    Utf8,
+    /// With the byte of lesser weight first, or last.
+    Utf16(bool),
+    /// Text, which has no encoding.
+    Decoded,
+}
+
+impl Options {
+    /// `MAX_DEPTH` and `MAX_EXPANDED`, and a document type declaration is allowed.
+    pub fn new() -> Options {
+        Options { max_depth: MAX_DEPTH, max_expanded: MAX_EXPANDED, allows_doctype: true }
+    }
+
+    /// How deep elements may be nested. The root alone is a depth of 1. The can itself needs no such limit: it is for programs that
+    /// call themselves for each element within another.
+    pub fn max_depth(self, depth: usize) -> Options {
+        Options { max_depth: depth, ..self }
+    }
+
+    /// How many bytes entities and defaults of attributes may make beside as many as the document has. Each reference to an entity
+    /// counts as 16 bytes more, and so does each default for each element that it is for.
+    pub fn max_expanded(self, bytes: usize) -> Options {
+        Options { max_expanded: bytes, ..self }
+    }
+
+    /// Whether a document may have a document type declaration.
+    pub fn allow_doctype(self, is_allowed: bool) -> Options {
+        Options { allows_doctype: is_allowed, ..self }
+    }
+
+    /// Reads a document as `parse` does.
+    pub fn parse(self, bytes: &[u8]) -> Result<Document, XmlError> {
+        // The bytes of the byte order mark, which is not part of the text.
+        let (form, mark): (Form, usize) = match bytes {
+            [0xef, 0xbb, 0xbf, ..] => (Form::Utf8, 3),
+            [0xff, 0xfe, ..] => (Form::Utf16(true), 2),
+            [0xfe, 0xff, ..] => (Form::Utf16(false), 2),
+            [b'<', 0, ..] => (Form::Utf16(true), 0),
+            [0, b'<', ..] => (Form::Utf16(false), 0),
+            _ => (Form::Utf8, 0),
+        };
+        let body = bytes.get(mark..).unwrap_or(&[]);
+        if let Form::Utf16(is_little) = form {
+            if body.len() / 2 > MAX_LENGTH {
+                return Err(XmlError::new(XmlErrorKind::TooLong, 0, (1, 1)));
+            }
+            let mut text = String::new();
+            let read = decode(body, is_little, &mut text);
+            if !read {
+                return Err(error_in(text.as_str(), form, mark, Fault { kind: XmlErrorKind::InvalidEncoding, at: text.len() }));
+            }
+            return self.read(text.as_str(), form, mark);
+        }
+        match str::from_utf8(body) {
+            Ok(text) => self.read(text, form, mark),
+            Err(error) => {
+                let at = error.valid_up_to();
+                let before = str::from_utf8(body.get(..at).unwrap_or(&[])).unwrap_or("");
+                // A declaration of another encoding says more than the first byte that is not UTF-8.
+                let fault = match declaration(&mut Cursor::new(before), form) {
+                    Err(fault) if fault.kind == XmlErrorKind::UnsupportedEncoding => fault,
+                    _ => Fault { kind: XmlErrorKind::InvalidEncoding, at },
+                };
+                Err(error_in(before, form, mark, fault))
+            }
+        }
+    }
+
+    /// Reads a document as `parse_str` does.
+    pub fn parse_str(self, text: &str) -> Result<Document, XmlError> {
+        let mark = if text.starts_with("\u{feff}") { 3 } else { 0 };
+        self.read(slice(text, mark, text.len()), Form::Decoded, mark)
+    }
+
+    fn read(self, text: &str, form: Form, mark: usize) -> Result<Document, XmlError> {
+        match self.document(text, form) {
+            Ok(document) => Ok(document),
+            Err(fault) => Err(error_in(text, form, mark, fault)),
+        }
+    }
+
+    fn document(self, text: &str, form: Form) -> Result<Document, Fault> {
+        if text.len() > MAX_LENGTH {
+            return Err(Fault { kind: XmlErrorKind::TooLong, at: 0 });
+        }
+        check_characters(text)?;
+        let mut cursor = Cursor::new(text);
+        let is_standalone = declaration(&mut cursor, form)?;
+        let limit = self.max_expanded.saturating_add(text.len()).min(MAX_TOGETHER.saturating_sub(text.len()));
+        let mut store = Store::new(limit);
+        around(&mut cursor, &mut store)?;
+        let doctype_at = cursor.at;
+        let declared = if cursor.eat("<!DOCTYPE") {
+            if !self.allows_doctype {
+                return Err(Fault { kind: XmlErrorKind::DoctypeNotAllowed, at: doctype_at });
+            }
+            let declared = doctype::read(&mut cursor, &mut store, is_standalone)?;
+            around(&mut cursor, &mut store)?;
+            declared
+        } else {
+            Declared::new()
+        };
+        if cursor.is_at_end() {
+            return Err(Fault { kind: XmlErrorKind::NoRoot, at: cursor.at });
+        }
+        if cursor.peek() != b'<' {
+            return Err(Fault { kind: XmlErrorKind::OutsideRoot, at: cursor.at });
+        }
+        if cursor.starts("</") {
+            return Err(Fault { kind: XmlErrorKind::MismatchedTag, at: cursor.at });
+        }
+        if cursor.starts("<!") {
+            return Err(Fault { kind: XmlErrorKind::InvalidMarkup, at: cursor.at });
+        }
+        let root = short(store.nodes.len());
+        content::read(&mut cursor, &declared, &mut store, self.max_depth)?;
+        around(&mut cursor, &mut store)?;
+        if !cursor.is_at_end() {
+            return Err(Fault { kind: XmlErrorKind::OutsideRoot, at: cursor.at });
+        }
+        let Declared { doctype, entities, .. } = declared;
+        let Store { symbols, made, nodes, fields, bindings, .. } = store;
+        Ok(Document {
+            source: String::from(text),
+            entities: entities.text,
+            made,
+            names: symbols.names,
+            name_ends: symbols.ends,
+            nodes,
+            fields,
+            bindings,
+            lines: line_starts(text),
+            root,
+            doctype,
+        })
+    }
+}
+
+/// The error for `fault` in `text`, which was `form` after the `mark` bytes of a byte order mark.
+fn error_in(text: &str, form: Form, mark: usize, fault: Fault) -> XmlError {
+    let offset = match form {
+        Form::Utf16(_) => {
+            let mut units: usize = 0;
+            for c in slice(text, 0, fault.at).chars() {
+                units = units.saturating_add(c.len_utf16());
+            }
+            units.saturating_mul(2)
+        }
+        _ => fault.at,
+    };
+    XmlError::new(fault.kind, offset.saturating_add(mark), place_in(text, &line_starts(text), fault.at))
+}
+
+/// Adds to `out` the text that `bytes` are in UTF-16, as far as they are. Whether they all are.
+fn decode(bytes: &[u8], is_little: bool, out: &mut String) -> bool {
+    // The first half of a pair, if one came just before.
+    let mut high: Option<u32> = None;
+    for index in 0..bytes.len() / 2 {
+        let first = byte_at(bytes, index.saturating_mul(2));
+        let second = byte_at(bytes, index.saturating_mul(2).saturating_add(1));
+        let unit = if is_little { u16::from_le_bytes([first, second]) } else { u16::from_be_bytes([first, second]) } as u32;
+        let point = match high {
+            Some(high) => {
+                if unit < 0xdc00 || unit > 0xdfff {
+                    return false;
+                }
+                high.saturating_sub(0xd800).saturating_mul(0x400).saturating_add(unit.saturating_sub(0xdc00)).saturating_add(0x10000)
+            }
+            None => unit,
+        };
+        if high.is_none() && unit >= 0xd800 && unit <= 0xdbff {
+            high = Some(unit);
+            continue;
+        }
+        high = None;
+        match char::from_u32(point) {
+            Some(c) => out.push(c),
+            None => return false,
+        }
+    }
+    high.is_none() && bytes.len() % 2 == 0
+}
+
+fn byte_at(bytes: &[u8], at: usize) -> u8 {
+    match bytes.get(at) {
+        Some(&byte) => byte,
+        None => 0,
+    }
+}
+
+fn check_characters(text: &str) -> Result<(), Fault> {
+    let mut at: usize = 0;
+    for c in text.chars() {
+        if !is_char(c) {
+            return Err(Fault { kind: XmlErrorKind::InvalidCharacter, at });
+        }
+        at = at.saturating_add(c.len_utf8());
+    }
+    Ok(())
+}
+
+/// Reads white space, comments and processing instructions outside of the root element (§2.8, Misc).
+fn around(cursor: &mut Cursor<'_>, store: &mut Store) -> Result<(), Fault> {
+    // Each round takes a comment or an instruction.
+    for _ in cursor.at..cursor.text.len() {
+        cursor.space();
+        let start = cursor.at;
+        if cursor.eat("<!--") {
+            let low = cursor.at;
+            let text = cursor.comment()?;
+            let span = store.kept(text, low, Buffer::Source);
+            store.push_node(Shape::Comment, NONE, (start, cursor.at), EMPTY, span);
+        } else if cursor.eat("<?") {
+            let (target, data) = cursor.instruction()?;
+            // What follows the data is `?>`.
+            let span = store.kept(data, cursor.at.saturating_sub(2).saturating_sub(data.len()), Buffer::Source);
+            let target = store.symbols.id(target);
+            store.push_node(Shape::Instruction, NONE, (start, cursor.at), target, span);
+        } else {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// Reads the XML declaration, if there is one (§2.8), and says whether it has `standalone="yes"`.
+fn declaration(cursor: &mut Cursor<'_>, form: Form) -> Result<bool, Fault> {
+    let wrong = XmlErrorKind::InvalidDeclaration;
+    let mut is_standalone = false;
+    let begins = cursor.starts("<?xml ") || cursor.starts("<?xml\t") || cursor.starts("<?xml\n") || cursor.starts("<?xml\r");
+    if !begins {
+        // Without a declaration a document is UTF-8, or has a byte order mark.
+        return Ok(false);
+    }
+    cursor.eat("<?xml");
+    cursor.space();
+    cursor.expect("version", wrong)?;
+    let (version, at) = setting(cursor)?;
+    if !is_version(version) {
+        return Err(Fault { kind: wrong, at });
+    }
+    let mut has_space = cursor.space();
+    if has_space && cursor.eat("encoding") {
+        let (encoding, at) = setting(cursor)?;
+        check_encoding(encoding, form, at)?;
+        has_space = cursor.space();
+    }
+    if has_space && cursor.eat("standalone") {
+        let (value, at) = setting(cursor)?;
+        if value != "yes" && value != "no" {
+            return Err(Fault { kind: wrong, at });
+        }
+        is_standalone = value == "yes";
+        cursor.space();
+    }
+    cursor.expect("?>", wrong)?;
+    Ok(is_standalone)
+}
+
+/// The value after `=` in the XML declaration, and where it is.
+fn setting<'a>(cursor: &mut Cursor<'a>) -> Result<(&'a str, usize), Fault> {
+    cursor.space();
+    cursor.expect("=", XmlErrorKind::InvalidDeclaration)?;
+    cursor.space();
+    let at = cursor.at.saturating_add(1);
+    Ok((cursor.quoted(XmlErrorKind::InvalidDeclaration)?, at))
+}
+
+/// `1.` and digits. All of them are read as 1.0 (§2.8).
+fn is_version(text: &str) -> bool {
+    for &byte in text.as_bytes().get(2..).unwrap_or(&[]) {
+        if !byte.is_ascii_digit() {
+            return false;
+        }
+    }
+    text.starts_with("1.") && text.len() > 2
+}
+
+fn check_encoding(name: &str, form: Form, at: usize) -> Result<(), Fault> {
+    let mut is_first = true;
+    for &byte in name.as_bytes() {
+        let is_allowed = byte.is_ascii_alphabetic()
+            || !is_first && (byte.is_ascii_digit() || byte == b'.' || byte == b'_' || byte == b'-');
+        if !is_allowed {
+            return Err(Fault { kind: XmlErrorKind::InvalidDeclaration, at });
+        }
+        is_first = false;
+    }
+    if is_first {
+        return Err(Fault { kind: XmlErrorKind::InvalidDeclaration, at });
+    }
+    let is_utf8 = name.eq_ignore_ascii_case("UTF-8");
+    let is_little = name.eq_ignore_ascii_case("UTF-16LE");
+    let is_big = name.eq_ignore_ascii_case("UTF-16BE");
+    let is_utf16 = is_little || is_big || name.eq_ignore_ascii_case("UTF-16");
+    let agrees = match form {
+        Form::Decoded => return Ok(()),
+        Form::Utf8 => is_utf8,
+        Form::Utf16(true) => is_utf16 && !is_big,
+        Form::Utf16(false) => is_utf16 && !is_little,
+    };
+    if agrees {
+        return Ok(());
+    }
+    let kind = if is_utf8 || is_utf16 { XmlErrorKind::EncodingMismatch } else { XmlErrorKind::UnsupportedEncoding };
+    Err(Fault { kind, at })
+}

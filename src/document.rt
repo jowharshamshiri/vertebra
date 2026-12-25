@@ -1,0 +1,611 @@
+// Copyright 2026 The vertebra contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! A document that was read, and the ways through it.
+
+use crate::scan::slice;
+use std::string::String;
+use std::vec::Vec;
+
+/// No node, no binding.
+pub(crate) const NONE: u32 = u32::MAX;
+
+/// The symbols that every document has, in this order: the empty text, and the two namespaces that are never declared.
+pub(crate) const EMPTY: u32 = 0;
+pub(crate) const XML: u32 = 1;
+pub(crate) const XMLNS: u32 = 2;
+pub(crate) const XML_NAMESPACE: &str = "http://www.w3.org/XML/1998/namespace";
+pub(crate) const XMLNS_NAMESPACE: &str = "http://www.w3.org/2000/xmlns/";
+
+/// Which of a document's texts something stands in.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Buffer {
+    /// The document as it was given.
+    Source,
+    /// The texts of its entities.
+    Entities,
+    /// What was put together of pieces, or changed.
+    Made,
+}
+
+/// Part of one of the texts.
+#[derive(Clone, Copy)]
+pub(crate) struct Span {
+    pub(crate) low: u32,
+    pub(crate) high: u32,
+    pub(crate) buffer: Buffer,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Shape {
+    Element,
+    Text,
+    Comment,
+    Instruction,
+}
+
+/// Nodes are in the order of the text: an element is followed by all that is in it.
+#[derive(Clone, Copy)]
+pub(crate) struct Record {
+    pub(crate) shape: Shape,
+    /// The element that it is in, or NONE.
+    pub(crate) parent: u32,
+    /// The index of the node after this one and all that is in it.
+    pub(crate) after: u32,
+    pub(crate) start: u32,
+    pub(crate) end: u32,
+    /// The symbol of an element's local name, or of an instruction's target.
+    pub(crate) name: u32,
+    /// Symbols, of an element alone.
+    pub(crate) prefix: u32,
+    pub(crate) namespace: u32,
+    /// The text of what is no element. Of an element, `low` and `high` are the indices of its attributes.
+    pub(crate) text: Span,
+    /// The innermost namespace declaration that holds in an element, or NONE.
+    pub(crate) scope: u32,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Field {
+    pub(crate) name: u32,
+    pub(crate) prefix: u32,
+    pub(crate) namespace: u32,
+    pub(crate) value: Span,
+    pub(crate) start: u32,
+    pub(crate) end: u32,
+    pub(crate) is_default: bool,
+}
+
+/// A prefix bound to a namespace: both are symbols.
+#[derive(Clone, Copy)]
+pub(crate) struct Binding {
+    pub(crate) prefix: u32,
+    pub(crate) namespace: u32,
+    /// The declaration before it that holds too, or NONE.
+    pub(crate) outer: u32,
+    /// The one of the same prefix that it hides, or NONE.
+    pub(crate) hidden: u32,
+}
+
+#[derive(Drop)]
+pub(crate) struct DoctypeText {
+    pub(crate) name: String,
+    pub(crate) public_id: Option<String>,
+    pub(crate) system_id: Option<String>,
+}
+
+/// An XML document. It owns its text, so what it was read from can go.
+#[derive(Drop)]
+pub struct Document {
+    pub(crate) source: String,
+    pub(crate) entities: String,
+    pub(crate) made: String,
+    /// The texts of the symbols, one after another, and where each ends.
+    pub(crate) names: String,
+    pub(crate) name_ends: Vec<u32>,
+    pub(crate) nodes: Vec<Record>,
+    pub(crate) fields: Vec<Field>,
+    pub(crate) bindings: Vec<Binding>,
+    /// The byte where each line but the first begins.
+    pub(crate) lines: Vec<u32>,
+    pub(crate) root: u32,
+    pub(crate) doctype: Option<DoctypeText>,
+}
+
+/// The symbol's text among `names`.
+pub(crate) fn symbol_text<'a>(names: &'a str, ends: &[u32], symbol: u32) -> &'a str {
+    let index = symbol as usize;
+    let start = if index == 0 { 0 } else { ends.get(index - 1).map_or(0, |&end| end as usize) };
+    slice(names, start, ends.get(index).map_or(0, |&end| end as usize))
+}
+
+/// Where the lines of `text` begin, but for the first: after a line feed, a carriage return, or both together.
+pub(crate) fn line_starts(text: &str) -> Vec<u32> {
+    let mut starts: Vec<u32> = Vec::new();
+    let mut at: u32 = 0;
+    let mut returned = false;
+    for &byte in text.as_bytes() {
+        if returned && byte != b'\n' {
+            starts.push(at);
+        }
+        at = at.saturating_add(1);
+        if byte == b'\n' {
+            starts.push(at);
+        }
+        returned = byte == b'\r';
+    }
+    if returned {
+        starts.push(at);
+    }
+    starts
+}
+
+/// The line and the column of byte `at` of `text`, both from 1. A column counts characters.
+pub(crate) fn place_in(text: &str, lines: &[u32], at: usize) -> (usize, usize) {
+    let line = lines.partition_point(|&start| start as usize <= at);
+    let start = if line == 0 { 0 } else { lines.get(line - 1).map_or(0, |&start| start as usize) };
+    let mut column: usize = 1;
+    let mut end = start;
+    for c in slice(text, start, text.len()).chars() {
+        end = end.saturating_add(c.len_utf8());
+        if end > at {
+            break;
+        }
+        column = column.saturating_add(1);
+    }
+    (line.saturating_add(1), column)
+}
+
+impl Document {
+    /// The one element that all others are in.
+    pub fn root(&self) -> Element<'_> {
+        Element { document: self, index: self.root }
+    }
+
+    /// The root element, and the comments and processing instructions before and after it.
+    pub fn nodes(&self) -> Nodes<'_>
+        ensures ends { specs.span result.at result.end < specs.endless }
+    {
+        Nodes { document: self, at: 0, end: self.count() }
+    }
+
+    /// The document type declaration, if there is one.
+    pub fn doctype(&self) -> Option<Doctype<'_>> {
+        match &self.doctype {
+            Some(text) => Some(Doctype { text }),
+            None => None,
+        }
+    }
+
+    /// The document as it was given, in UTF-8 and without a byte order mark. All ranges count its bytes.
+    pub fn text(&self) -> &str {
+        self.source.as_str()
+    }
+
+    /// The line and the column of the byte `at` of `text`, both from 1. A column counts characters. What it costs grows with the
+    /// length of the line up to there, and hardly with the number of lines.
+    pub fn position(&self, at: usize) -> (usize, usize) {
+        place_in(self.source.as_str(), &self.lines, at)
+    }
+
+    fn count(&self) -> u32 {
+        u32::try_from(self.nodes.len()).unwrap_or(NONE)
+    }
+
+    fn record(&self, index: u32) -> Option<Record> {
+        match self.nodes.get(index as usize) {
+            Some(record) => Some(*record),
+            None => None,
+        }
+    }
+
+    fn symbol(&self, symbol: u32) -> &str {
+        symbol_text(self.names.as_str(), &self.name_ends, symbol)
+    }
+
+    fn span(&self, span: Span) -> &str {
+        let text = match span.buffer {
+            Buffer::Source => self.source.as_str(),
+            Buffer::Entities => self.entities.as_str(),
+            Buffer::Made => self.made.as_str(),
+        };
+        slice(text, span.low as usize, span.high as usize)
+    }
+}
+
+/// What a document type declaration names. Its entities and attributes have done their work, and are not kept.
+#[derive(Clone, Copy)]
+pub struct Doctype<'a> {
+    text: &'a DoctypeText,
+}
+
+impl<'a> Doctype<'a> {
+    /// The name that the root element should have. It is not compared.
+    pub fn name(self) -> &'a str {
+        self.text.name.as_str()
+    }
+
+    pub fn public_id(self) -> Option<&'a str> {
+        match &self.text.public_id {
+            Some(id) => Some(id.as_str()),
+            None => None,
+        }
+    }
+
+    /// The address of another file with declarations. It is never read.
+    pub fn system_id(self) -> Option<&'a str> {
+        match &self.text.system_id {
+            Some(id) => Some(id.as_str()),
+            None => None,
+        }
+    }
+}
+
+/// An element, a text, a comment or a processing instruction. A copy costs nothing.
+#[derive(Clone, Copy)]
+pub struct Node<'a> {
+    document: &'a Document,
+    index: u32,
+}
+
+/// What a node is.
+#[derive(Clone, Copy)]
+pub enum Kind<'a> {
+    Element(Element<'a>),
+    /// Text between tags, with its references and CDATA sections as what they stand for. It is never empty, and two never touch.
+    Text(&'a str),
+    /// What is between `<!--` and `-->`.
+    Comment(&'a str),
+    /// The target and the data of `<?target data?>`.
+    Instruction(&'a str, &'a str),
+}
+
+impl<'a> Node<'a> {
+    pub fn kind(self) -> Kind<'a> {
+        let Some(record) = self.document.record(self.index) else { return Kind::Text("") };
+        match record.shape {
+            Shape::Element => Kind::Element(Element { document: self.document, index: self.index }),
+            Shape::Text => Kind::Text(self.document.span(record.text)),
+            Shape::Comment => Kind::Comment(self.document.span(record.text)),
+            Shape::Instruction => Kind::Instruction(self.document.symbol(record.name), self.document.span(record.text)),
+        }
+    }
+
+    /// The bytes of `Document::text` where it stands, from the first to the one after the last. For what an entity made, that is
+    /// the reference in the document.
+    pub fn range(self) -> (usize, usize) {
+        range_of(self.document, self.index)
+    }
+
+    /// The element that it is in; none for the root and what is beside it.
+    pub fn parent(self) -> Option<Element<'a>> {
+        parent_of(self.document, self.index)
+    }
+}
+
+fn range_of(document: &Document, index: u32) -> (usize, usize) {
+    match document.record(index) {
+        Some(record) => (record.start as usize, record.end as usize),
+        None => (0, 0),
+    }
+}
+
+fn parent_of<'a>(document: &'a Document, index: u32) -> Option<Element<'a>> {
+    let parent = document.record(index)?.parent;
+    if parent == NONE { None } else { Some(Element { document, index: parent }) }
+}
+
+/// An element. A copy costs nothing.
+#[derive(Clone, Copy)]
+pub struct Element<'a> {
+    document: &'a Document,
+    index: u32,
+}
+
+impl<'a> Element<'a> {
+    fn record(self) -> Option<Record> {
+        self.document.record(self.index)
+    }
+
+    /// Its name without the prefix.
+    pub fn name(self) -> &'a str {
+        match self.record() {
+            Some(record) => self.document.symbol(record.name),
+            None => "",
+        }
+    }
+
+    /// The name of its namespace, or "" if it is in none.
+    pub fn namespace(self) -> &'a str {
+        match self.record() {
+            Some(record) => self.document.symbol(record.namespace),
+            None => "",
+        }
+    }
+
+    /// Its prefix as written, or "" if it has none.
+    pub fn prefix(self) -> &'a str {
+        match self.record() {
+            Some(record) => self.document.symbol(record.prefix),
+            None => "",
+        }
+    }
+
+    /// Whether it has this name and is in this namespace, "" being none.
+    pub fn is(self, namespace: &str, name: &str) -> bool {
+        self.name() == name && self.namespace() == namespace
+    }
+
+    /// The value of the attribute that has this name and no namespace. It looks at one attribute after another: to read many of an
+    /// element that has many, go over `attributes` once.
+    pub fn attribute(self, name: &str) -> Option<&'a str> {
+        self.attribute_ns("", name)
+    }
+
+    /// The value of the attribute that has this name in this namespace, "" being none. It costs what `attribute` does.
+    pub fn attribute_ns(self, namespace: &str, name: &str) -> Option<&'a str> {
+        for attribute in self.attributes() {
+            if attribute.name() == name && attribute.namespace() == namespace {
+                return Some(attribute.value());
+            }
+        }
+        None
+    }
+
+    /// Its attributes, in the order of the text, and after them those that the document type gives it. Namespace declarations are
+    /// not among them.
+    pub fn attributes(self) -> Attributes<'a>
+        ensures ends { specs.span result.at result.end < specs.endless }
+    {
+        self.fields(false)
+    }
+
+    /// The namespace declarations that it has itself, as attributes: `xmlns`, or the prefix `xmlns` and the name `p`.
+    pub fn declarations(self) -> Attributes<'a>
+        ensures ends { specs.span result.at result.end < specs.endless }
+    {
+        self.fields(true)
+    }
+
+    fn fields(self, declarations: bool) -> Attributes<'a>
+        ensures ends { specs.span result.at result.end < specs.endless }
+    {
+        let (at, end) = match self.record() {
+            Some(record) => (record.text.low, record.text.high),
+            None => (0, 0),
+        };
+        Attributes { document: self.document, at, end, declarations }
+    }
+
+    /// The namespace that `prefix` stands for here, "" being the default one; none if nothing binds it. It is for names within
+    /// values, as `xsi:type` has them. It looks at one declaration that holds here after another.
+    pub fn namespace_of(self, prefix: &str) -> Option<&'a str> {
+        if prefix == "xml" {
+            return Some(XML_NAMESPACE);
+        }
+        if prefix == "xmlns" {
+            return Some(XMLNS_NAMESPACE);
+        }
+        let mut next = self.record()?.scope;
+        for _ in 0..self.document.bindings.len() {
+            let Some(&binding) = self.document.bindings.get(next as usize) else { break };
+            if self.document.symbol(binding.prefix) == prefix {
+                return if binding.namespace == EMPTY && prefix.len() > 0 { None } else { Some(self.document.symbol(binding.namespace)) };
+            }
+            next = binding.outer;
+        }
+        if prefix.len() == 0 { Some("") } else { None }
+    }
+
+    /// What is directly in it: elements, texts, comments and processing instructions, white space between elements too.
+    pub fn nodes(self) -> Nodes<'a>
+        ensures ends { specs.span result.at result.end < specs.endless }
+    {
+        let end = match self.record() {
+            Some(record) => record.after,
+            None => 0,
+        };
+        Nodes { document: self.document, at: self.index.saturating_add(1), end }
+    }
+
+    /// The elements directly in it.
+    pub fn children(self) -> Children<'a>
+        ensures ends { specs.span result.nodes.at result.nodes.end < specs.endless }
+    {
+        Children { nodes: self.nodes() }
+    }
+
+    /// The elements in it at any depth, in the order of the text. It is not one of them itself.
+    pub fn descendants(self) -> Descendants<'a>
+        ensures ends { specs.span result.at result.end < specs.endless }
+    {
+        let nodes = self.nodes();
+        Descendants { document: self.document, at: nodes.at, end: nodes.end }
+    }
+
+    /// The first element directly in it that has this name and is in this namespace, "" being none.
+    pub fn child(self, namespace: &str, name: &str) -> Option<Element<'a>> {
+        for child in self.children() {
+            if child.is(namespace, name) {
+                return Some(child);
+            }
+        }
+        None
+    }
+
+    /// All text in it, that of the elements within it too. Each call puts it together anew: asked of every element of a deep
+    /// document, that costs the product of its length and its depth.
+    pub fn text(self) -> String {
+        let mut out = String::new();
+        let nodes = self.nodes();
+        for index in nodes.at..nodes.end {
+            if let Some(record) = self.document.record(index) {
+                if record.shape == Shape::Text {
+                    out.push_str(self.document.span(record.text));
+                }
+            }
+        }
+        out
+    }
+
+    /// The element that it is in; none for the root.
+    pub fn parent(self) -> Option<Element<'a>> {
+        parent_of(self.document, self.index)
+    }
+
+    /// The bytes of `Document::text` from its start tag to the end of its end tag, as `Node::range` has them.
+    pub fn range(self) -> (usize, usize) {
+        range_of(self.document, self.index)
+    }
+}
+
+/// An attribute. A copy costs nothing.
+#[derive(Clone, Copy)]
+pub struct Attribute<'a> {
+    document: &'a Document,
+    field: Field,
+}
+
+impl<'a> Attribute<'a> {
+    /// Its name without the prefix.
+    pub fn name(self) -> &'a str {
+        self.document.symbol(self.field.name)
+    }
+
+    /// The name of its namespace, or "" if it is in none, as every attribute without a prefix is.
+    pub fn namespace(self) -> &'a str {
+        self.document.symbol(self.field.namespace)
+    }
+
+    pub fn prefix(self) -> &'a str {
+        self.document.symbol(self.field.prefix)
+    }
+
+    /// Its value, with the references as what they stand for and white space as spaces (§3.3.3).
+    pub fn value(self) -> &'a str {
+        self.document.span(self.field.value)
+    }
+
+    /// The bytes of `Document::text` from its name to the end of its value. For a default, that is the start tag.
+    pub fn range(self) -> (usize, usize) {
+        (self.field.start as usize, self.field.end as usize)
+    }
+
+    /// Whether it is not in the tag, and the document type gives it.
+    pub fn is_default(self) -> bool {
+        self.field.is_default
+    }
+}
+
+/// The nodes beside each other in an element or a document.
+#[derive(Clone, Copy)]
+pub struct Nodes<'a> {
+    document: &'a Document,
+    at: u32,
+    end: u32,
+}
+
+impl<'a> Nodes<'a> {
+    fn step(&mut self) -> Option<Node<'a>>
+        ensures { specs.Goes_on self.old.at self.old.end result self.new.at self.new.end }
+    {
+        if self.at >= self.end {
+            return None;
+        }
+        let index = self.at;
+        let after = self.document.record(index)?.after;
+        self.at = if after > index { after } else { self.end };
+        Some(Node { document: self.document, index })
+    }
+}
+
+impl<'a> Iterator for Nodes<'a> {
+    type Item = Node<'a>;
+
+    ghost next_gives = { specs.Lifted specs.Gives_node };
+    ghost remaining = { specs.nodes_left };
+
+    fn next(&mut self) -> Option<Node<'a>> {
+        self.step()
+    }
+}
+
+/// The elements directly in an element.
+#[derive(Clone, Copy)]
+pub struct Children<'a> {
+    nodes: Nodes<'a>,
+}
+
+impl<'a> Iterator for Children<'a> {
+    type Item = Element<'a>;
+
+    ghost next_gives = { specs.Lifted specs.Gives_child };
+    ghost remaining = { specs.children_left };
+
+    fn next(&mut self) -> Option<Element<'a>> {
+        while let Some(node) = self.nodes.step() {
+            if let Kind::Element(element) = node.kind() {
+                return Some(element);
+            }
+        }
+        None
+    }
+}
+
+/// The elements in an element, at any depth.
+#[derive(Clone, Copy)]
+pub struct Descendants<'a> {
+    document: &'a Document,
+    at: u32,
+    end: u32,
+}
+
+impl<'a> Iterator for Descendants<'a> {
+    type Item = Element<'a>;
+
+    ghost next_gives = { specs.Lifted specs.Gives_descendant };
+    ghost remaining = { specs.descendants_left };
+
+    fn next(&mut self) -> Option<Element<'a>> {
+        while self.at < self.end {
+            let index = self.at;
+            self.at += 1;
+            if let Some(record) = self.document.record(index) {
+                if record.shape == Shape::Element {
+                    return Some(Element { document: self.document, index });
+                }
+            }
+        }
+        None
+    }
+}
+
+/// Attributes of an element.
+#[derive(Clone, Copy)]
+pub struct Attributes<'a> {
+    document: &'a Document,
+    at: u32,
+    end: u32,
+    /// Whether it gives namespace declarations, or all others.
+    declarations: bool,
+}
+
+impl<'a> Iterator for Attributes<'a> {
+    type Item = Attribute<'a>;
+
+    ghost next_gives = { specs.Lifted specs.Gives_attribute };
+    ghost remaining = { specs.attributes_left };
+
+    fn next(&mut self) -> Option<Attribute<'a>> {
+        while self.at < self.end {
+            let index = self.at;
+            self.at += 1;
+            if let Some(&field) = self.document.fields.get(index as usize) {
+                if (field.namespace == XMLNS) == self.declarations {
+                    return Some(Attribute { document: self.document, field });
+                }
+            }
+        }
+        None
+    }
+}

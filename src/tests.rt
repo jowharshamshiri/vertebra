@@ -1,0 +1,21 @@
+// Copyright 2026 The vertebra contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! What each rule refuses and what it lets through.
+
+use crate::document::{line_starts, place_in};
+use crate::scan::{Cursor, Reference};
+use std::vec::Vec;
+
+#[test]
+#[partial]
+fn places_count_lines_and_characters() {
+    let text = "a\r\né\rb\n\nc";
+    let lines = line_starts(text);
+    let places: [(usize, (usize, usize)); 7] =
+        [(0, (1, 1)), (1, (1, 2)), (3, (2, 1)), (5, (2, 2)), (6, (3, 1)), (8, (4, 1)), (9, (5, 1))];
+    for &(at, place) in &places {
+        assert!(place_in(text, &lines, at) == place);
+    }
+    assert!(place_in(text, &lines, 100) == (5, 2));
+}

@@ -1,0 +1,228 @@
+// Copyright 2026 The vertebra contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Going over a text from left to right.
+
+use crate::chars::{is_name_char, is_name_start, is_space};
+use crate::error::XmlErrorKind;
+
+/// What is wrong, and the byte of the text gone over where it is.
+#[derive(Clone, Copy)]
+pub(crate) struct Fault {
+    pub(crate) kind: XmlErrorKind,
+    pub(crate) at: usize,
+}
+
+/// A place in a text.
+#[derive(Clone, Copy)]
+pub(crate) struct Cursor<'a> {
+    pub(crate) text: &'a str,
+    pub(crate) at: usize,
+}
+
+/// `text` from `start` to `end`.
+pub(crate) fn slice<'a>(text: &'a str, start: usize, end: usize) -> &'a str {
+    text.get(start..end).unwrap_or("")
+}
+
+impl<'a> Cursor<'a> {
+    pub(crate) fn new(text: &'a str) -> Cursor<'a> {
+        Cursor { text, at: 0 }
+    }
+
+    /// The next byte, or 0 at the end: no document has U+0000.
+    pub(crate) fn peek(&self) -> u8 {
+        match self.text.as_bytes().get(self.at) {
+            Some(&byte) => byte,
+            None => 0,
+        }
+    }
+
+    pub(crate) fn is_at_end(&self) -> bool {
+        self.at >= self.text.len()
+    }
+
+    pub(crate) fn fault(&self, kind: XmlErrorKind) -> Fault {
+        Fault { kind: if self.is_at_end() { XmlErrorKind::UnexpectedEnd } else { kind }, at: self.at }
+    }
+
+    pub(crate) fn starts(&self, what: &str) -> bool {
+        starts_at(self.text, self.at, what)
+    }
+
+    /// Passes over `what`, if it is next.
+    pub(crate) fn eat(&mut self, what: &str) -> bool {
+        let is_next = self.starts(what);
+        if is_next {
+            self.at = self.at.saturating_add(what.len());
+        }
+        is_next
+    }
+
+    pub(crate) fn expect(&mut self, what: &str, kind: XmlErrorKind) -> Result<(), Fault> {
+        if self.eat(what) { Ok(()) } else { Err(self.fault(kind)) }
+    }
+
+    /// Passes over white space, and says whether there was any.
+    pub(crate) fn space(&mut self) -> bool {
+        let from = self.at;
+        if let Some(rest) = self.text.as_bytes().get(from..) {
+            for &byte in rest {
+                if !is_space(byte) {
+                    break;
+                }
+                self.at = self.at.saturating_add(1);
+            }
+        }
+        self.at != from
+    }
+
+    pub(crate) fn expect_space(&mut self, kind: XmlErrorKind) -> Result<(), Fault> {
+        if self.space() { Ok(()) } else { Err(self.fault(kind)) }
+    }
+
+    /// The characters from here on that a name may have (Nmtoken); maybe none.
+    pub(crate) fn token(&mut self) -> &'a str {
+        let from = self.at;
+        for c in slice(self.text, from, self.text.len()).chars() {
+            if !is_name_char(c) {
+                break;
+            }
+            self.at = self.at.saturating_add(c.len_utf8());
+        }
+        slice(self.text, from, self.at)
+    }
+
+    /// The name that is next (Name), with any colons.
+    pub(crate) fn name(&mut self) -> Result<&'a str, Fault> {
+        let before = *self;
+        let name = self.token();
+        match name.chars().next() {
+            Some(first) if is_name_start(first) => Ok(name),
+            _ => Err(before.fault(XmlErrorKind::InvalidName)),
+        }
+    }
+
+    /// A name without a colon, as those of entities, notations and targets have to be (Namespaces §7).
+    pub(crate) fn plain_name(&mut self) -> Result<&'a str, Fault> {
+        let before = *self;
+        let name = self.name()?;
+        if has_byte(name, b':') { Err(before.fault(XmlErrorKind::InvalidName)) } else { Ok(name) }
+    }
+
+    /// The text before the next `end`, and passes over both. None, and stays, if there is no such end.
+    pub(crate) fn until(&mut self, end: &str) -> Option<&'a str> {
+        let from = self.at;
+        for at in from..self.text.len() {
+            if starts_at(self.text, at, end) {
+                self.at = at.saturating_add(end.len());
+                return Some(slice(self.text, from, at));
+            }
+        }
+        None
+    }
+
+    /// The text in quotes that is next.
+    pub(crate) fn quoted(&mut self, kind: XmlErrorKind) -> Result<&'a str, Fault> {
+        let quote = match self.peek() {
+            b'"' => "\"",
+            b'\'' => "'",
+            _ => return Err(self.fault(kind)),
+        };
+        self.at = self.at.saturating_add(1);
+        match self.until(quote) {
+            Some(text) => Ok(text),
+            None => Err(Fault { kind: XmlErrorKind::UnexpectedEnd, at: self.text.len() }),
+        }
+    }
+
+    /// The text of a comment, after its `<!--` (§2.5).
+    pub(crate) fn comment(&mut self) -> Result<&'a str, Fault> {
+        let Some(text) = self.until("--") else {
+            return Err(Fault { kind: XmlErrorKind::UnexpectedEnd, at: self.text.len() });
+        };
+        if self.eat(">") {
+            return Ok(text);
+        }
+        Err(Fault { kind: XmlErrorKind::InvalidComment, at: self.at.saturating_sub(2) })
+    }
+
+    /// The target and the data of a processing instruction, after its `<?` (§2.6).
+    pub(crate) fn instruction(&mut self) -> Result<(&'a str, &'a str), Fault> {
+        let before = *self;
+        let target = self.plain_name()?;
+        if target.eq_ignore_ascii_case("xml") {
+            return Err(before.fault(XmlErrorKind::MisplacedDeclaration));
+        }
+        if self.eat("?>") {
+            return Ok((target, ""));
+        }
+        self.expect_space(XmlErrorKind::InvalidInstruction)?;
+        match self.until("?>") {
+            Some(data) => Ok((target, data)),
+            None => Err(Fault { kind: XmlErrorKind::UnexpectedEnd, at: self.text.len() }),
+        }
+    }
+}
+
+pub(crate) fn starts_at(text: &str, at: usize, what: &str) -> bool {
+    match text.as_bytes().get(at..) {
+        Some(rest) => rest.starts_with(what.as_bytes()),
+        None => false,
+    }
+}
+
+pub(crate) fn has_byte(text: &str, wanted: u8) -> bool {
+    for &byte in text.as_bytes() {
+        if byte == wanted {
+            return true;
+        }
+    }
+    false
+}
+
+/// What a reference stands for, by its text between `&` and `;`.
+#[derive(Clone, Copy)]
+pub(crate) enum Reference<'a> {
+    Character(char),
+    Entity(&'a str),
+}
+
+impl<'a> Cursor<'a> {
+    /// The reference that is next, at its `&` (§4.1). The five entities that every document has are characters.
+    pub(crate) fn reference(&mut self) -> Result<Reference<'a>, Fault> {
+        let fault = Fault { kind: XmlErrorKind::InvalidReference, at: self.at };
+        self.at = self.at.saturating_add(1);
+        if self.eat("#") {
+            let base: u32 = if self.eat("x") { 16 } else { 10 };
+            let mut number: u32 = 0;
+            let mut digits: usize = 0;
+            let rest = self.text.as_bytes().get(self.at..).unwrap_or(&[]);
+            for &byte in rest {
+                let Some(digit) = (byte as char).to_digit(base) else { break };
+                number = number.saturating_mul(base).saturating_add(digit);
+                digits = digits.saturating_add(1);
+            }
+            self.at = self.at.saturating_add(digits);
+            if digits == 0 || !self.eat(";") {
+                return Err(fault);
+            }
+            return match char::from_u32(number) {
+                Some(c) if crate::chars::is_char(c) => Ok(Reference::Character(c)),
+                _ => Err(fault),
+            };
+        }
+        let Ok(name) = self.plain_name() else { return Err(fault) };
+        if !self.eat(";") {
+            return Err(fault);
+        }
+        Ok(match name {
+            "lt" => Reference::Character('<'),
+            "gt" => Reference::Character('>'),
+            "amp" => Reference::Character('&'),
+            "quot" => Reference::Character('"'),
+            "apos" => Reference::Character('\''),
+            _ => Reference::Entity(name),
+        })
+    }
+}

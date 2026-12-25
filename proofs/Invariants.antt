@@ -1,0 +1,32 @@
+-- Copyright 2026 The vertebra contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Each step of a search leaves fewer nodes to look at.
+
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.vertebra.crate.given use
+    document-impl-Iterator-for-Attributes-a-next-given, document-impl-Iterator-for-Children-a-next-given,
+    document-impl-Iterator-for-Descendants-a-next-given
+from Rattle.vertebra.specs use span
+from RattleGenerated.Prelude use ◌≤◌
+
+abbrev pub document-impl-Iterator-for-Children-a-next {𝓁} : document-impl-Iterator-for-Children-a-next-given {𝓁, _}
+document-impl-Iterator-for-Children-a-next = record {
+  loop-self = λ now. span now.self.old.nodes.at now.self.old.nodes.end
+    ≤ span now.args.self.old.nodes.at now.args.self.old.nodes.end;
+  loop-self-measure = λ now. span now.self.nodes.at now.self.nodes.end;
+}
+
+abbrev pub document-impl-Iterator-for-Descendants-a-next {𝓁} : document-impl-Iterator-for-Descendants-a-next-given {𝓁, _}
+document-impl-Iterator-for-Descendants-a-next = record {
+  loop-self = λ now. span now.self.old.at now.self.old.end ≤ span now.args.self.old.at now.args.self.old.end;
+  loop-self-measure = λ now. span now.self.at now.self.end;
+}
+
+abbrev pub document-impl-Iterator-for-Attributes-a-next {𝓁} : document-impl-Iterator-for-Attributes-a-next-given {𝓁, _}
+document-impl-Iterator-for-Attributes-a-next = record {
+  loop-self = λ now. span now.self.old.at now.self.old.end ≤ span now.args.self.old.at now.args.self.old.end;
+  loop-self-measure = λ now. span now.self.at now.self.end;
+}

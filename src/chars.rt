@@ -1,0 +1,47 @@
+// Copyright 2026 The vertebra contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Which characters may stand where (XML 1.0, Fifth Edition).
+
+/// Whether a document may have it (§2.2, Char).
+pub(crate) fn is_char(c: char) -> bool {
+    match c {
+        '\t' | '\n' | '\r' => true,
+        '\u{fffe}' | '\u{ffff}' => false,
+        _ => c >= ' ',
+    }
+}
+
+/// White space (§2.3, S).
+pub(crate) fn is_space(byte: u8) -> bool {
+    byte == b' ' || byte == b'\t' || byte == b'\n' || byte == b'\r'
+}
+
+/// Whether a name may begin with it (§2.3, NameStartChar). The colon is one of these: `split` looks at it.
+pub(crate) fn is_name_start(c: char) -> bool {
+    match c {
+        'a'..='z' | 'A'..='Z' | '_' | ':' => true,
+        '\u{c0}'..='\u{d6}' | '\u{d8}'..='\u{f6}' | '\u{f8}'..='\u{2ff}' | '\u{370}'..='\u{37d}' | '\u{37f}'..='\u{1fff}' => true,
+        '\u{200c}'..='\u{200d}' | '\u{2070}'..='\u{218f}' | '\u{2c00}'..='\u{2fef}' | '\u{3001}'..='\u{d7ff}' => true,
+        '\u{f900}'..='\u{fdcf}' | '\u{fdf0}'..='\u{fffd}' | '\u{10000}'..='\u{effff}' => true,
+        _ => false,
+    }
+}
+
+/// Whether a name may have it after its first character (§2.3, NameChar).
+pub(crate) fn is_name_char(c: char) -> bool {
+    match c {
+        '-' | '.' | '0'..='9' | '\u{b7}' | '\u{300}'..='\u{36f}' | '\u{203f}'..='\u{2040}' => true,
+        _ => is_name_start(c),
+    }
+}
+
+/// Whether a public identifier may have it (§2.3, PubidChar).
+pub(crate) fn is_public_char(byte: u8) -> bool {
+    match byte {
+        b' ' | b'\r' | b'\n' | b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' => true,
+        b'-' | b'\'' | b'(' | b')' | b'+' | b',' | b'.' | b'/' | b':' | b'=' | b'?' => true,
+        b';' | b'!' | b'*' | b'#' | b'@' | b'$' | b'_' | b'%' => true,
+        _ => false,
+    }
+}

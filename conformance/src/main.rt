@@ -1,0 +1,403 @@
+// Copyright 2026 The vertebra contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Runs vertebra on the W3C's XML Conformance Test Suite, whose catalogues it reads with vertebra itself, and times it on documents
+//! that make work grow.
+//!
+//!     conformance cases FOLDER EXPECTED    every case for the Fifth Edition, with the result that EXPECTED has for it
+//!     conformance results FOLDER           what EXPECTED would be
+//!     conformance times [NAME...]
+//!     conformance trees FILE               the result and the tree of each document in FILE, which has them as lines in hexadecimal
+
+#![dialect(Rust)]
+
+use std::collections::BTreeMap;
+use std::process::ExitCode;
+use std::time::Instant;
+use vertebra::{Attribute, Document, Element, Kind, Nodes, XmlErrorKind, parse, parse_str};
+
+const CATALOGUES: [&str; 18] = [
+    "xmltest/xmltest.xml",
+    "japanese/japanese.xml",
+    "sun/sun-valid.xml",
+    "sun/sun-invalid.xml",
+    "sun/sun-not-wf.xml",
+    "sun/sun-error.xml",
+    "oasis/oasis.xml",
+    "ibm/ibm_oasis_invalid.xml",
+    "ibm/ibm_oasis_not-wf.xml",
+    "ibm/ibm_oasis_valid.xml",
+    "eduni/errata-2e/errata2e.xml",
+    "eduni/errata-3e/errata3e.xml",
+    "eduni/errata-4e/errata4e.xml",
+    "eduni/misc/ht-bh.xml",
+    "eduni/namespaces/1.0/rmt-ns10.xml",
+    "eduni/namespaces/errata-1e/errata1e.xml",
+    // Some cases for XML 1.1 name a recommendation of 1.0 too.
+    "eduni/namespaces/1.1/rmt-ns11.xml",
+    "eduni/xml-1.1/xml11.xml",
+];
+
+struct Case {
+    id: String,
+    kind: String,
+    entities: String,
+    /// Colons mean nothing in it.
+    is_plain: bool,
+    path: String,
+    output: Option<String>,
+}
+
+/// The cases for the Fifth Edition of XML 1.0, and how many others there are.
+fn cases(folder: &str) -> (Vec<Case>, usize) {
+    let mut out = Vec::new();
+    let mut others = 0;
+    for file in CATALOGUES {
+        let text = std::fs::read_to_string(format!("{folder}/{file}")).expect(file);
+        // Most catalogues are the inside of an element.
+        let inside = match text.find("?>") {
+            Some(at) if text.starts_with("<?xml") => &text[at + 2..],
+            _ => &text[..],
+        };
+        let place = &file[..file.rfind('/').unwrap() + 1];
+        let catalogue = parse_str(&format!("<all>{inside}</all>")).expect(file);
+        for test in catalogue.root().descendants() {
+            if !test.is("", "TEST") {
+                continue;
+            }
+            let get = |name: &str, other: &str| test.attribute(name).unwrap_or(other).to_string();
+            let edition = get("EDITION", "5");
+            let version = get("RECOMMENDATION", "XML1.0");
+            if version == "XML1.1" || version == "NS1.1" || !edition.split(' ').any(|e| e == "5") {
+                others += 1;
+                continue;
+            }
+            out.push(Case {
+                id: get("ID", ""),
+                kind: get("TYPE", ""),
+                entities: get("ENTITIES", "none"),
+                is_plain: get("NAMESPACE", "yes") == "no",
+                path: format!("{folder}/{place}{}", get("URI", "")),
+                output: test.attribute("OUTPUT").map(|o| format!("{folder}/{place}{o}")),
+            });
+        }
+    }
+    (out, others)
+}
+
+fn escaped(text: &str, out: &mut String) {
+    for c in text.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\t' => out.push_str("&#9;"),
+            '\n' => out.push_str("&#10;"),
+            '\r' => out.push_str("&#13;"),
+            c => out.push(c),
+        }
+    }
+}
+
+fn qualified(prefix: &str, name: &str) -> String {
+    if prefix == "" { name.to_string() } else { format!("{prefix}:{name}") }
+}
+
+enum Next<'a> {
+    Nodes(Nodes<'a>),
+    End(Element<'a>),
+}
+
+/// The first of the suite's canonical forms: no comments, attributes by name, everything escaped.
+fn canonical(document: &Document) -> String {
+    let mut out = String::new();
+    let mut left = vec![Next::Nodes(document.nodes())];
+    while let Some(next) = left.pop() {
+        let mut nodes = match next {
+            Next::End(element) => {
+                out.push_str(&format!("</{}>", qualified(element.prefix(), element.name())));
+                continue;
+            }
+            Next::Nodes(nodes) => nodes,
+        };
+        let Some(node) = nodes.next() else { continue };
+        left.push(Next::Nodes(nodes));
+        match node.kind() {
+            Kind::Text(text) => escaped(text, &mut out),
+            Kind::Comment(_) => {}
+            Kind::Instruction(target, data) => out.push_str(&format!("<?{target} {data}?>")),
+            Kind::Element(element) => {
+                let name = |a: Attribute<'_>| if a.name() == "xmlns" && a.prefix() == "" { "xmlns".to_string() } else { qualified(a.prefix(), a.name()) };
+                let mut attributes: Vec<(String, String)> = Vec::new();
+                for a in element.attributes().chain(element.declarations()) {
+                    attributes.push((name(a), a.value().to_string()));
+                }
+                attributes.sort();
+                out.push_str(&format!("<{}", qualified(element.prefix(), element.name())));
+                for (name, value) in &attributes {
+                    out.push_str(&format!(" {name}=\""));
+                    escaped(value, &mut out);
+                    out.push('"');
+                }
+                out.push('>');
+                left.push(Next::End(element));
+                left.push(Next::Nodes(element.nodes()));
+            }
+        }
+    }
+    out
+}
+
+/// Whether the canonical form is what the suite's file has, which may begin with the notations.
+fn is_output(made: &str, path: &str) -> bool {
+    let wanted = std::fs::read_to_string(path).expect(path);
+    let wanted = match wanted.find("]>\n") {
+        Some(at) if wanted.starts_with("<!DOCTYPE") => &wanted[at + 3..],
+        _ => &wanted[..],
+    };
+    made == wanted
+}
+
+fn result(case: &Case) -> (String, Option<Document>) {
+    match parse(&std::fs::read(&case.path).expect(&case.path)) {
+        Ok(document) => ("accepted".to_string(), Some(document)),
+        Err(error) => (format!("{:?}", error.kind()), None),
+    }
+}
+
+fn run_cases(folder: &str, expected: &str) -> bool {
+    let mut wanted: BTreeMap<String, String> = BTreeMap::new();
+    let text = std::fs::read_to_string(expected).expect(expected);
+    for line in text.lines() {
+        let (id, result) = line.split_once(' ').expect(line);
+        wanted.insert(id.to_string(), result.to_string());
+    }
+    let (cases, others) = cases(folder);
+    let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut wrong = 0;
+    for case in &cases {
+        let (result, document) = result(case);
+        let reaches_out = result == "ExternalEntity" || result == "UnknownEntity";
+        // What the suite says, whatever expected.txt has.
+        let (group, is_right) = match case.kind.as_str() {
+            "not-wf" if case.entities == "none" => ("not well formed: refused", document.is_none()),
+            "not-wf" => ("not well formed by way of another file: listed", true),
+            "error" => ("free to choose: listed", true),
+            _ if case.is_plain => ("without namespaces: listed", true),
+            // One of the two is declared as XML 1.1 besides, and has a line end that only that has.
+            _ if result == "UnsupportedEncoding" => ("in another encoding: refused", true),
+            _ if reaches_out => ("refers to what is not read: refused", true),
+            _ => ("well formed: accepted", document.is_some()),
+        };
+        *counts.entry(group).or_insert(0) += 1;
+        if !is_right || wanted.get(&case.id) != Some(&result) {
+            wrong += 1;
+            println!("{} ({}, entities {}): {result}, expected {:?}", case.id, case.kind, case.entities, wanted.get(&case.id));
+        }
+        if let (Some(document), Some(output)) = (document, &case.output) {
+            // What an external DTD would add is not in the tree, nor is an instruction within the document type, as one case has it.
+            if case.entities == "none" && case.id != "ibm-valid-P29-ibm29v01.xml" {
+                *counts.entry("with a tree to compare: the same").or_insert(0) += 1;
+                if !is_output(&canonical(&document), output) {
+                    wrong += 1;
+                    println!("{}: another tree: {}", case.id, canonical(&document));
+                }
+            }
+        }
+    }
+    for (group, count) in &counts {
+        println!("{count:5} {group}");
+    }
+    println!("{others:5} for XML 1.1 or older editions: left out");
+    if wanted.len() != cases.len() {
+        wrong += 1;
+        println!("{} cases, and {expected} has {}", cases.len(), wanted.len());
+    }
+    println!("{wrong} wrong");
+    wrong == 0
+}
+
+/// All that a tree has, on one line, for comparing it with what another reader makes.
+fn written(document: &Document) -> String {
+    let mut out: Vec<String> = Vec::new();
+    let mut left = vec![Next::Nodes(document.nodes())];
+    while let Some(next) = left.pop() {
+        let mut nodes = match next {
+            Next::End(_) => {
+                out.push("end".to_string());
+                continue;
+            }
+            Next::Nodes(nodes) => nodes,
+        };
+        let Some(node) = nodes.next() else { continue };
+        left.push(Next::Nodes(nodes));
+        match node.kind() {
+            Kind::Text(text) => out.push(format!("text {}", hexadecimal(text))),
+            Kind::Comment(text) => out.push(format!("comment {}", hexadecimal(text))),
+            Kind::Instruction(target, data) => out.push(format!("instruction {} {}", hexadecimal(target), hexadecimal(data))),
+            Kind::Element(element) => {
+                out.push(format!("element {}|{}|{}", hexadecimal(element.namespace()), hexadecimal(element.name()), hexadecimal(element.prefix())));
+                let mut attributes: Vec<String> = Vec::new();
+                for a in element.attributes() {
+                    attributes.push(format!("{}|{}={}", hexadecimal(a.namespace()), hexadecimal(a.name()), hexadecimal(a.value())));
+                }
+                attributes.sort();
+                out.extend(attributes);
+                left.push(Next::End(element));
+                left.push(Next::Nodes(element.nodes()));
+            }
+        }
+    }
+    out.join(",")
+}
+
+fn hexadecimal(text: &str) -> String {
+    text.bytes().map(|b| format!("{b:02x}")).collect()
+}
+
+fn run_trees(file: &str) {
+    for line in std::fs::read_to_string(file).expect(file).lines() {
+        let mut bytes: Vec<u8> = Vec::new();
+        for at in 0..line.len() / 2 {
+            bytes.push(u8::from_str_radix(&line[2 * at..2 * at + 2], 16).expect(line));
+        }
+        match parse(&bytes) {
+            Ok(document) => println!("accepted {}", written(&document)),
+            Err(error) => println!("{:?} {}", error.kind(), error.offset()),
+        }
+    }
+}
+
+fn numbered(before: &str, after: &str, n: usize) -> String {
+    let mut out = String::new();
+    for i in 0..n {
+        out.push_str(before);
+        out.push_str(&i.to_string());
+        out.push_str(after);
+    }
+    out
+}
+
+/// A document of a size that grows with `n`, and what becomes of it.
+fn hard(name: &str, n: usize) -> (String, Option<XmlErrorKind>) {
+    let text = match name {
+        "text" => format!("<a>{}</a>", "lorem ipsum ".repeat(n)),
+        "elements" => format!("<a>{}</a>", "<b/>".repeat(n)),
+        "a feed" => format!("<rss>{}</rss>", "<item id='1'><title>A &amp; b</title></item>\n".repeat(n)),
+        "attributes" => format!("<a {}/>", numbered("b", "='' ", n)),
+        "attributes with a prefix" => format!("<a xmlns:p='u' {}/>", numbered("p:b", "='' ", n)),
+        "attributes of one prefix each" => format!("<a {}{}/>", numbered("xmlns:p", "='u' ", n), numbered("p0:b", "='' ", n)),
+        "declared attributes" => format!("<!DOCTYPE a [<!ATTLIST a {}>]><a {}/>", numbered("b", " ID #IMPLIED ", n), numbered("b", "='' ", n)),
+        "declared attributes, many elements" => {
+            format!("<!DOCTYPE a [<!ATTLIST b {}>]><a>{}</a>", numbered("b", " ID #IMPLIED ", n), "<b/>".repeat(n))
+        }
+        "namespaces" => format!("<a {}/>", numbered("xmlns:b", "='u' ", n)),
+        "namespaces and elements" => format!("<a {}>{}</a>", numbered("xmlns:b", "='u' ", n), "<b0:c/>".repeat(n)),
+        "a long namespace" => format!("<a xmlns='{}'>{}</a>", "u".repeat(n), "<b/>".repeat(n)),
+        "a namespace on each" => format!("<a>{}</a>", numbered("<b xmlns:p='u", "'/>", n)),
+        "nested" => format!("{}{}", "<a>".repeat(n), "</a>".repeat(n)),
+        "nested, with namespaces" => format!("{}{}", numbered("<a xmlns:p", "='u'>", n), "</a>".repeat(n)),
+        "entities" => format!("<!DOCTYPE a [{}]><a>{}</a>", numbered("<!ENTITY e", " 'x'>", n), format!("&e{};", n - 1).repeat(n)),
+        "entities in values" => format!("<!DOCTYPE a [{}]><a>{}</a>", numbered("<!ENTITY e", " 'x'>", n), "<b c='&e0;'/>".repeat(n)),
+        "entities in a row" => {
+            format!("<!DOCTYPE a [<!ENTITY e0 ''>{}]><a>&e{};</a>", (1..n).map(|i| format!("<!ENTITY e{i} '&e{};'>", i - 1)).collect::<String>(), n - 1)
+        }
+        "a long name" => format!("<{}/>", "a".repeat(n)),
+        "colons" => format!("<a {}='1'/>", "b:".repeat(n)),
+        "references" => format!("<a>{}</a>", "&#65;".repeat(n)),
+        "ampersands" => format!("<a>{}</a>", "&".repeat(n)),
+        "pieces of text" => format!("<a>{}</a>", "x<![CDATA[y]]>&#65;".repeat(n)),
+        "comments" => format!("<a>{}</a>", "x<!--c-->".repeat(n)),
+        "comments without an end" => format!("<a>{}", "<!-".repeat(n)),
+        "a comment without an end" => format!("<a><!--{}", "- ".repeat(n)),
+        "CDATA without an end" => format!("<a><![CDATA[{}", "]]".repeat(n)),
+        "brackets" => format!("<a>{}</a>", "]]".repeat(n)),
+        "instructions" => format!("<a>{}</a>", "<?p ?>".repeat(n)),
+        "white space" => format!("<a{}/>", " ".repeat(n)),
+        "line ends" => format!("<a>{}</a>", "\r".repeat(n)),
+        "a content model" => format!("<!DOCTYPE a [<!ELEMENT a {}b{}>]><a/>", "(".repeat(n), ")".repeat(n)),
+        "parameter entities" => format!("<!DOCTYPE a [{}{}]><a/>", numbered("<!ENTITY % p", " '<!--x-->'>", n), numbered("%p", ";", n)),
+        "a tag without an end" => format!("<a {}", numbered("b", "='' ", n)),
+        _ => panic!("no such document"),
+    };
+    let result = match name {
+        "colons" => Some(XmlErrorKind::InvalidName),
+        "ampersands" => Some(XmlErrorKind::InvalidReference),
+        "comments without an end" => Some(XmlErrorKind::InvalidMarkup),
+        "a comment without an end" | "CDATA without an end" | "a tag without an end" => Some(XmlErrorKind::UnexpectedEnd),
+        "attributes of one prefix each" => None,
+        _ => None,
+    };
+    (text, result)
+}
+
+const HARD: [&str; 33] = [
+    "text", "elements", "a feed", "attributes", "attributes with a prefix", "attributes of one prefix each", "declared attributes",
+    "declared attributes, many elements", "namespaces", "namespaces and elements", "a long namespace", "a namespace on each", "nested",
+    "nested, with namespaces", "entities", "entities in values", "entities in a row", "a long name", "colons", "references", "ampersands",
+    "pieces of text", "comments", "comments without an end", "a comment without an end", "CDATA without an end", "brackets",
+    "instructions", "white space", "line ends", "a content model", "parameter entities", "a tag without an end",
+];
+
+/// The least of some times for reading `text`, in microseconds, and the result.
+fn time(text: &str) -> (u128, Option<XmlErrorKind>) {
+    let mut least = u128::MAX;
+    let mut result = None;
+    for _ in 0..5 {
+        let start = Instant::now();
+        let read = vertebra::Options::new().max_depth(usize::MAX).parse(text.as_bytes());
+        least = least.min(start.elapsed().as_micros());
+        result = read.err().map(|e| e.kind());
+    }
+    (least, result)
+}
+
+fn run_times(only: &[&str]) -> bool {
+    let mut is_right = true;
+    println!("{:36} {:>10} {:>12} {:>12}", "", "bytes", "20,000", "200,000");
+    for name in HARD {
+        if only.len() > 0 && !only.contains(&name) {
+            continue;
+        }
+        let (few, _) = hard(name, 20_000);
+        let (many, wanted) = hard(name, 200_000);
+        let (before, _) = time(&few);
+        let (after, result) = time(&many);
+        println!("{name:36} {:>10} {before:>9} us {after:>9} us", many.len());
+        // Ten times the text may take 25 times as long, since the larger does not fit the processor's caches. A square takes 100.
+        if after > 25 * before.max(200) {
+            println!("  too long");
+            is_right = false;
+        }
+        if result != wanted {
+            println!("  {result:?}, not {wanted:?}");
+            is_right = false;
+        }
+    }
+    is_right
+}
+
+fn main() -> ExitCode {
+    let arguments: Vec<String> = std::env::args().skip(1).collect();
+    let words: Vec<&str> = arguments.iter().map(|a| a.as_str()).collect();
+    let is_right = match words.as_slice() {
+        ["cases", folder, expected] => run_cases(folder, expected),
+        ["results", folder] => {
+            for case in &cases(folder).0 {
+                println!("{} {}", case.id, result(case).0);
+            }
+            true
+        }
+        ["times", only @ ..] => run_times(only),
+        ["trees", file] => {
+            run_trees(file);
+            true
+        }
+        _ => {
+            eprintln!("usage: conformance cases FOLDER EXPECTED | results FOLDER | times [NAME...] | trees FILE");
+            false
+        }
+    };
+    if is_right { ExitCode::SUCCESS } else { ExitCode::FAILURE }
+}

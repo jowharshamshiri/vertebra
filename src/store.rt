@@ -1,0 +1,409 @@
+// Copyright 2026 The vertebra contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! What a reading collects: symbols for names, nodes, and how much entities may still make.
+
+use crate::chars::is_name_start;
+use crate::document::{Binding, Buffer, Field, NONE, Record, Shape, Span, XML_NAMESPACE, XMLNS_NAMESPACE};
+use crate::error::XmlErrorKind;
+use crate::scan::{Cursor, Fault, Reference, has_byte, slice};
+use std::collections::BTreeMap;
+use std::string::String;
+use std::vec::Vec;
+
+/// What a reference or a default of an attribute costs beside its text, so that empty ones are bounded too.
+pub(crate) const COST: usize = 16;
+
+/// `count` as the number of 32 bits that nodes hold. No text of a document is long enough for the largest.
+pub(crate) fn short(count: usize) -> u32 {
+    u32::try_from(count).unwrap_or(NONE)
+}
+
+/// Sets `list[index]`, after NONE for all before it that are not there yet.
+pub(crate) fn put(list: &mut Vec<u32>, index: u32, value: u32) {
+    let index = index as usize;
+    if list.len() <= index {
+        list.resize(index.saturating_add(1), NONE);
+    }
+    if let Some(slot) = list.get_mut(index) {
+        *slot = value;
+    }
+}
+
+pub(crate) fn at(list: &[u32], index: u32) -> u32 {
+    match list.get(index as usize) {
+        Some(&value) => value,
+        None => NONE,
+    }
+}
+
+/// Texts by numbers, each text once.
+#[derive(Drop)]
+pub(crate) struct Symbols {
+    ids: BTreeMap<String, u32>,
+    pub(crate) names: String,
+    pub(crate) ends: Vec<u32>,
+}
+
+impl Symbols {
+    /// With EMPTY, XML and XMLNS.
+    fn new() -> Symbols {
+        let mut symbols = Symbols { ids: BTreeMap::new(), names: String::new(), ends: Vec::new() };
+        symbols.id("");
+        symbols.id(XML_NAMESPACE);
+        symbols.id(XMLNS_NAMESPACE);
+        symbols
+    }
+
+    pub(crate) fn find(&self, text: &str) -> Option<u32> {
+        match self.ids.get(text) {
+            Some(&id) => Some(id),
+            None => None,
+        }
+    }
+
+    pub(crate) fn id(&mut self, text: &str) -> u32 {
+        if let Some(id) = self.find(text) {
+            return id;
+        }
+        let id = short(self.ends.len());
+        self.names.push_str(text);
+        self.ends.push(short(self.names.len()));
+        self.ids.insert(String::from(text), id);
+        id
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EntityKind {
+    /// Its text, from the one to the other in `Entities::text`.
+    Internal(usize, usize),
+    External,
+    Unparsed,
+}
+
+/// The general entities.
+#[derive(Drop)]
+pub(crate) struct Entities {
+    pub(crate) text: String,
+    pub(crate) kinds: Vec<EntityKind>,
+    /// The index of the entity that has a symbol for its name, or NONE.
+    of_symbol: Vec<u32>,
+}
+
+impl Entities {
+    pub(crate) fn new() -> Entities {
+        Entities { text: String::new(), kinds: Vec::new(), of_symbol: Vec::new() }
+    }
+
+    /// The first declaration of a name counts (§4.2).
+    pub(crate) fn declare(&mut self, symbol: u32, kind: EntityKind) {
+        if at(&self.of_symbol, symbol) == NONE {
+            put(&mut self.of_symbol, symbol, short(self.kinds.len()));
+            self.kinds.push(kind);
+        }
+    }
+
+    /// The text of the entity `name`, its place among the entities and in their text.
+    pub(crate) fn text_of(&self, symbols: &Symbols, name: &str) -> Result<(u32, usize, &str), XmlErrorKind> {
+        let Some(symbol) = symbols.find(name) else { return Err(XmlErrorKind::UnknownEntity) };
+        let index = at(&self.of_symbol, symbol);
+        match self.kinds.get(index as usize) {
+            Some(&EntityKind::Internal(low, high)) => Ok((index, low, slice(self.text.as_str(), low, high))),
+            Some(&EntityKind::External) => Err(XmlErrorKind::ExternalEntity),
+            Some(&EntityKind::Unparsed) => Err(XmlErrorKind::UnparsedEntity),
+            None => Err(XmlErrorKind::UnknownEntity),
+        }
+    }
+}
+
+/// Text that is not yet a node, since more may follow.
+#[derive(Clone, Copy)]
+struct Run {
+    span: Span,
+    start: u32,
+    end: u32,
+}
+
+#[derive(Drop)]
+pub(crate) struct Store {
+    pub(crate) symbols: Symbols,
+    pub(crate) made: String,
+    pub(crate) nodes: Vec<Record>,
+    pub(crate) fields: Vec<Field>,
+    pub(crate) bindings: Vec<Binding>,
+    /// What entities and defaults may still make, in bytes.
+    left: usize,
+    /// For each entity, 0 while a reference to it is being read, else NONE.
+    being_read: Vec<u32>,
+    run: Option<Run>,
+}
+
+impl Store {
+    pub(crate) fn new(limit: usize) -> Store {
+        Store {
+            symbols: Symbols::new(),
+            made: String::new(),
+            nodes: Vec::new(),
+            fields: Vec::new(),
+            bindings: Vec::new(),
+            left: limit,
+            being_read: Vec::new(),
+            run: None,
+        }
+    }
+
+    pub(crate) fn left(&self) -> usize {
+        self.left
+    }
+
+    /// Counts `bytes`, and one COST, as made.
+    pub(crate) fn spend(&mut self, bytes: usize) -> Result<(), XmlErrorKind> {
+        let cost = bytes.saturating_add(COST);
+        if cost > self.left {
+            return Err(XmlErrorKind::TooMuchExpansion);
+        }
+        self.left -= cost;
+        Ok(())
+    }
+
+    /// Notes that the text of an entity is being read, which it must not be already, and counts it.
+    pub(crate) fn enter(&mut self, entity: u32, bytes: usize) -> Result<(), XmlErrorKind> {
+        if at(&self.being_read, entity) != NONE {
+            return Err(XmlErrorKind::RecursiveEntity);
+        }
+        self.spend(bytes)?;
+        put(&mut self.being_read, entity, 0);
+        Ok(())
+    }
+
+    pub(crate) fn leave(&mut self, entity: u32) {
+        put(&mut self.being_read, entity, NONE);
+    }
+
+    /// The end of a text of `made` that began at `low`.
+    fn made_since(&self, low: usize) -> Span {
+        Span { low: short(low), high: short(self.made.len()), buffer: Buffer::Made }
+    }
+
+    /// `text`, which stands at `low` in `buffer`, with its line ends as line feeds (§2.11).
+    pub(crate) fn kept(&mut self, text: &str, low: usize, buffer: Buffer) -> Span {
+        if buffer == Buffer::Source && has_byte(text, b'\r') {
+            let from = self.made.len();
+            push_lines(&mut self.made, text);
+            return self.made_since(from);
+        }
+        Span { low: short(low), high: short(low.saturating_add(text.len())), buffer }
+    }
+
+    /// The value of an attribute, normalized (§3.3.3). `text` is what is in quotes at `low` in `buffer`, and `is_tokenized` says that
+    /// the document type declares another type for the attribute than CDATA.
+    pub(crate) fn value(
+        &mut self,
+        entities: &Entities,
+        text: &str,
+        low: usize,
+        buffer: Buffer,
+        is_tokenized: bool,
+    ) -> Result<Span, Fault> {
+        if !is_tokenized && is_plain_value(text) {
+            return Ok(Span { low: short(low), high: short(low.saturating_add(text.len())), buffer });
+        }
+        let mut out = String::new();
+        self.push_value(entities, text, buffer == Buffer::Source, &mut out)?;
+        let from = self.made.len();
+        if is_tokenized {
+            push_words(&mut self.made, out.as_str());
+        } else {
+            self.made.push_str(out.as_str());
+        }
+        Ok(self.made_since(from))
+    }
+
+    fn push_value(&mut self, entities: &Entities, text: &str, is_source: bool, out: &mut String) -> Result<(), Fault> {
+        let mut outer: Vec<(Cursor<'_>, u32)> = Vec::new();
+        let mut cursor = Cursor::new(text);
+        // The entity whose text `cursor` goes over, and the reference in `text` that led to it.
+        let mut entity = NONE;
+        let mut reference: usize = 0;
+        // Each round takes a byte or more of a text, and each reference cost more than the round that ends its text.
+        for _ in 0..text.len().saturating_add(self.left).saturating_add(1) {
+            if cursor.is_at_end() {
+                let Some((before, its_entity)) = outer.pop() else { return Ok(()) };
+                self.leave(entity);
+                cursor = before;
+                entity = its_entity;
+                continue;
+            }
+            if outer.len() == 0 {
+                reference = cursor.at;
+            }
+            let byte = cursor.peek();
+            if byte == b'<' {
+                return Err(Fault { kind: XmlErrorKind::MarkupInValue, at: reference });
+            }
+            if byte != b'&' {
+                push_spaced(&mut cursor, is_source && outer.len() == 0, out);
+                continue;
+            }
+            match cursor.reference() {
+                Err(fault) => return Err(Fault { kind: fault.kind, at: reference }),
+                Ok(Reference::Character(c)) => out.push(c),
+                Ok(Reference::Entity(name)) => {
+                    let (index, _, its_text) = match entities.text_of(&self.symbols, name) {
+                        Ok(found) => found,
+                        Err(kind) => return Err(Fault { kind, at: reference }),
+                    };
+                    if let Err(kind) = self.enter(index, its_text.len()) {
+                        return Err(Fault { kind, at: reference });
+                    }
+                    outer.push((cursor, entity));
+                    cursor = Cursor::new(its_text);
+                    entity = index;
+                }
+            }
+        }
+        Err(Fault { kind: XmlErrorKind::TooMuchExpansion, at: reference })
+    }
+
+    /// Adds a node that is no element. `range` is where it stands in the document.
+    pub(crate) fn push_node(&mut self, shape: Shape, parent: u32, range: (usize, usize), name: u32, text: Span) {
+        let index = self.nodes.len();
+        self.nodes.push(Record {
+            shape,
+            parent,
+            after: short(index.saturating_add(1)),
+            start: short(range.0),
+            end: short(range.1),
+            name,
+            prefix: crate::document::EMPTY,
+            namespace: crate::document::EMPTY,
+            text,
+            scope: NONE,
+        });
+    }
+
+    /// Adds `text` to the text that is being put together. `span` is where it stands, unless it stands nowhere.
+    pub(crate) fn push_text(&mut self, texts: Texts<'_>, text: &str, span: Option<Span>, range: (usize, usize)) {
+        if text.len() == 0 {
+            return;
+        }
+        let (before, start) = match self.run {
+            None => {
+                if let Some(span) = span {
+                    self.run = Some(Run { span, start: short(range.0), end: short(range.1) });
+                    return;
+                }
+                (None, short(range.0))
+            }
+            Some(run) => (Some(run.span), run.start),
+        };
+        let mut low = self.made.len();
+        if let Some(before) = before {
+            if before.buffer == Buffer::Made && before.high as usize == low {
+                low = before.low as usize;
+            } else {
+                let copy = String::from(texts.part(self.made.as_str(), before));
+                self.made.push_str(copy.as_str());
+            }
+        }
+        self.made.push_str(text);
+        self.run = Some(Run { span: self.made_since(low), start, end: short(range.1) });
+    }
+
+    /// Makes a node of the text that was put together, if there is any.
+    pub(crate) fn end_text(&mut self, parent: u32) {
+        if let Some(run) = self.run {
+            self.run = None;
+            self.push_node(Shape::Text, parent, (run.start as usize, run.end as usize), crate::document::EMPTY, run.span);
+        }
+    }
+}
+
+/// The texts that do not change while the elements are read.
+#[derive(Clone, Copy)]
+pub(crate) struct Texts<'a> {
+    pub(crate) source: &'a str,
+    pub(crate) entities: &'a str,
+}
+
+impl<'a> Texts<'a> {
+    pub(crate) fn part<'b>(&self, made: &'b str, span: Span) -> &'b str
+    where
+        'a: 'b,
+    {
+        let text: &'b str = match span.buffer {
+            Buffer::Source => self.source,
+            Buffer::Entities => self.entities,
+            Buffer::Made => made,
+        };
+        slice(text, span.low as usize, span.high as usize)
+    }
+}
+
+/// Whether a value is what stands in the quotes.
+fn is_plain_value(text: &str) -> bool {
+    for &byte in text.as_bytes() {
+        if byte < b' ' || byte == b'&' || byte == b'<' {
+            return false;
+        }
+    }
+    true
+}
+
+/// Passes over a value up to the next reference or `<`, with a space for each white space, and one for a line end of two characters.
+fn push_spaced(cursor: &mut Cursor<'_>, is_source: bool, out: &mut String) {
+    let mut returned = false;
+    for c in slice(cursor.text, cursor.at, cursor.text.len()).chars() {
+        if c == '&' || c == '<' {
+            break;
+        }
+        cursor.at = cursor.at.saturating_add(c.len_utf8());
+        let follows = returned && c == '\n';
+        returned = is_source && c == '\r';
+        if !follows {
+            out.push(if c == '\t' || c == '\n' || c == '\r' { ' ' } else { c });
+        }
+    }
+}
+
+/// Adds `text` with a line feed for each line end.
+pub(crate) fn push_lines(out: &mut String, text: &str) {
+    let mut returned = false;
+    for c in text.chars() {
+        let follows = returned && c == '\n';
+        returned = c == '\r';
+        if !follows {
+            out.push(if c == '\r' { '\n' } else { c });
+        }
+    }
+}
+
+/// Adds `text` without spaces at its ends, and with one for each run of them.
+pub(crate) fn push_words(out: &mut String, text: &str) {
+    let mut has_word = false;
+    let mut has_space = false;
+    for c in text.chars() {
+        if c == ' ' {
+            has_space = has_word;
+            continue;
+        }
+        if has_space {
+            out.push(' ');
+        }
+        out.push(c);
+        has_word = true;
+        has_space = false;
+    }
+}
+
+/// A name's prefix, or "", and its local part (Namespaces §4). None if it has more colons than one, or nothing on a side of it.
+pub(crate) fn split<'a>(name: &'a str) -> Option<(&'a str, &'a str)> {
+    let mut cursor = Cursor::new(name);
+    let Some(prefix) = cursor.until(":") else { return Some(("", name)) };
+    let local = slice(name, cursor.at, name.len());
+    match local.chars().next() {
+        Some(first) if prefix.len() > 0 && is_name_start(first) && !has_byte(local, b':') => Some((prefix, local)),
+        _ => None,
+    }
+}
