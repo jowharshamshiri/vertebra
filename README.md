@@ -190,7 +190,13 @@ pub const MAX_LENGTH: usize = 536_870_912;
 ## Errors
 
 `offset` is the byte in what was given: for `parse` in its bytes, UTF-16 or not, with a byte order mark counted. `line` and `column` count from 1, a column counts characters, and a byte order
-mark is not one. What is wrong within an entity is at the reference to it. An error holds nothing of the document. First the characters of the whole document are looked at, then the first mistake is told.
+mark is not one. What is wrong within an entity is at the reference to it. In a tag, the place is
+
+- its `<`, if the tag as a whole is wrong: `MismatchedTag`, `UnclosedElement`, `InvalidMarkup`, `TooDeep`;
+- the start of the name, if that of an element or attribute is: `InvalidName`, `RepeatedAttribute`, `UnboundPrefix`, `InvalidNamespace`. For an attribute that the document type adds it is the tag's `<`;
+- the first character that does not fit, for `InvalidTag`.
+
+An error holds nothing of the document. First the characters of the whole document are looked at, then the first mistake is told.
 
 | `XmlErrorKind` | When |
 |---|---|

@@ -26,7 +26,8 @@ pub const MAX_LENGTH: usize = 512 * 1024 * 1024;
 /// How much a document and what its entities make may have together, so that every place in it is a number of 32 bits.
 const MAX_TOGETHER: usize = 2 * MAX_LENGTH;
 
-/// Reads a document from its bytes: UTF-8, or UTF-16 with a byte order mark or a declaration that begins the text.
+/// Reads a document from its bytes: UTF-8 or UTF-16. They are UTF-16 if they begin with its byte order mark, or with `<` in it, whether
+/// or not a declaration follows.
 pub fn parse(bytes: &[u8]) -> Result<Document, XmlError> {
     Options::new().parse(bytes)
 }
